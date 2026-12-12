@@ -122,15 +122,17 @@ func main() {
 }
 
 func loadConfig(path string) *AgentConfig {
-	cfg := &AgentConfig{Interval: 5}
+	// Interval 必须留 0：loadConfig 只负责读配置文件，未配置时保持 0，
+	// 由 main 依次尝试「环境变量 INTERVAL」和最后的默认 5 秒。
+	// 早期这里写死 Interval: 5，会让 main 里 `if cfg.Interval == 0` 的环境变量兜底
+	// 永远不成立 —— systemd EnvironmentFile / docker -e INTERVAL= 全部失效，
+	// 只剩 -interval 命令行参数能改周期（实测日志一直打 interval=5s）。
+	cfg := &AgentConfig{}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return cfg
 	}
 	yaml.Unmarshal(data, cfg)
-	if cfg.Interval <= 0 {
-		cfg.Interval = 5
-	}
 	return cfg
 }
 

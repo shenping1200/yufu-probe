@@ -98,7 +98,9 @@ func applyDefaults(c *Config) {
 		c.Port = 8080
 	}
 	if c.OfflineThreshold == 0 {
-		c.OfflineThreshold = 15
+		// 默认 60：兼容 20 秒上报间隔（≥3× 间隔）。早先默认 15 时，
+		// 任何 interval > 15s 的客户端都会在两次上报之间被判离线，面板反复闪红。
+		c.OfflineThreshold = 60
 	}
 	if c.DBPath == "" {
 		c.DBPath = "data/probe.db"
