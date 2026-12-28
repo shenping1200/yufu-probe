@@ -701,6 +701,8 @@ button.danger:hover { background: var(--danger); color: #fff; }
 .dr-src { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 0; }
 .dr-src-item { display: inline-flex; align-items: center; gap: 4px; flex-direction: row; font-size: 13px; color: var(--text); }
 .dr-enable { flex-direction: row !important; align-items: center; gap: 6px; color: var(--text) !important; }
+.deploy-form .gp-row .dr-enable { flex-direction: row !important; align-items: center; justify-content: flex-start; gap: 6px; color: var(--text) !important; font-size: 12px; }
+.gp-hint { font-size: 12px; color: var(--text-2); line-height: 1.5; }
 
 /* 全局暂停/恢复总开关 */
 .deploy-pause { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-2); margin: 4px 0; }

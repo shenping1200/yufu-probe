@@ -28,6 +28,17 @@ import (
 // 因此不必要求用户精确输入 32 字节；但必须设置，否则无法解密已存密码。
 const deployKeyEnv = "YUFU_DEPLOY_KEY"
 
+// deployCPUConfirmCount 连续有效低 CPU 上报确认次数。
+// 调度器每 10s 一轮，要求基于不同的 last_seen 上报，避免重复读同一份 CPU 读数。
+const deployCPUConfirmCount = 2
+
+// deployCPUValidMin 低于此值的 CPU 读数视为异常假读数（agent 首次采样或采样失败会返回 0%）。
+const deployCPUValidMin = 0.5
+
+// deployXmrigCheckCmd 部署前挖矿进程检查命令。
+// pgrep -x xmrig 退出码：0=存在挖矿进程（跳过部署），1=无该进程（允许部署），>1=异常（跳过）。
+const deployXmrigCheckCmd = "pgrep -x xmrig"
+
 // deployKeyFileRel 未设置环境变量时，密钥持久化文件的默认相对路径。
 // 相对容器工作目录（/app），落在数据卷 /app/data 内，重启或重建容器都不会丢。
 const deployKeyFileRel = "data/.deploy_key"
@@ -153,9 +164,14 @@ type DeployRule struct {
 	// 非空→部署输出(Stdout)必须同时包含全部关键词（逗号分隔）才判成功，否则判失败。
 	// 用于「脚本恒 exit 0、但服务未必真起来」的快部署假成功场景。
 	SuccessKeywords string `json:"success_keywords"`
-	CreatedAt       int64  `json:"created_at"`
-	HasPassword     bool   `json:"has_password"`
-	pwEnc           string // 内部：加密后的密码，不对外序列化
+	// CPUMax：CPU 上限百分比。0 表示不启用 CPU 门槛（兼容旧规则）；
+	// >0 时仅当内存态实时 CPU 为有效读数（>=0.5%）且低于该值，并连续 deployCPUConfirmCount 次确认后才部署。
+	CPUMax float64 `json:"cpu_max"`
+	// CheckXmrig：部署前是否通过 Web SSH 执行 pgrep -x xmrig；发现挖矿进程则跳过部署。
+	CheckXmrig  bool   `json:"check_xmrig"`
+	CreatedAt   int64  `json:"created_at"`
+	HasPassword bool   `json:"has_password"`
+	pwEnc       string // 内部：加密后的密码，不对外序列化
 }
 
 func boolToInt(b bool) int {
@@ -169,9 +185,9 @@ func boolToInt(b bool) int {
 func GetDeployRuleByID(db *sql.DB, id int64) (*DeployRule, error) {
 	var r DeployRule
 	var src, enc sql.NullString
-	var enabled, conc int
-	err := db.QueryRow(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords FROM deploy_rules WHERE id=?`, id).
-		Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords)
+	var enabled, conc, xmrig int
+	err := db.QueryRow(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords, cpu_max, check_xmrig FROM deploy_rules WHERE id=?`, id).
+		Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords, &r.CPUMax, &xmrig)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +202,7 @@ func GetDeployRuleByID(db *sql.DB, id int64) (*DeployRule, error) {
 	if r.Timeout <= 0 {
 		r.Timeout = 60
 	}
+	r.CheckXmrig = xmrig != 0
 	r.HasPassword = strings.TrimSpace(enc.String) != ""
 	r.pwEnc = enc.String
 	return &r, nil
@@ -193,7 +210,7 @@ func GetDeployRuleByID(db *sql.DB, id int64) (*DeployRule, error) {
 
 // ListDeployRules 返回全部规则（不含密码密文，仅给 has_password 标记）
 func ListDeployRules(db *sql.DB) ([]DeployRule, error) {
-	rows, err := db.Query(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords FROM deploy_rules ORDER BY id`)
+	rows, err := db.Query(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords, cpu_max, check_xmrig FROM deploy_rules ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -202,8 +219,8 @@ func ListDeployRules(db *sql.DB) ([]DeployRule, error) {
 	for rows.Next() {
 		var r DeployRule
 		var src, enc sql.NullString
-		var enabled, conc int
-		if err := rows.Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords); err != nil {
+		var enabled, conc, xmrig int
+		if err := rows.Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords, &r.CPUMax, &xmrig); err != nil {
 			return nil, err
 		}
 		if src.Valid && src.String != "" {
@@ -217,6 +234,7 @@ func ListDeployRules(db *sql.DB) ([]DeployRule, error) {
 		if r.Timeout <= 0 {
 			r.Timeout = 60
 		}
+		r.CheckXmrig = xmrig != 0
 		r.HasPassword = strings.TrimSpace(enc.String) != ""
 		r.pwEnc = enc.String
 		out = append(out, r)
@@ -237,8 +255,8 @@ func CreateDeployRule(db *sql.DB, r *DeployRule, password string) error {
 	if r.Timeout <= 0 {
 		r.Timeout = 60
 	}
-	_, err = db.Exec(`INSERT INTO deploy_rules (name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, ssh_password_enc, success_keywords, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, enc, r.SuccessKeywords, time.Now().Unix())
+	_, err = db.Exec(`INSERT INTO deploy_rules (name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, ssh_password_enc, success_keywords, cpu_max, check_xmrig, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, enc, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), time.Now().Unix())
 	return err
 }
 
@@ -256,12 +274,12 @@ func UpdateDeployRule(db *sql.DB, id int64, r *DeployRule, password *string) err
 		if err != nil {
 			return err
 		}
-		_, err = db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, ssh_password_enc=? WHERE id=?`,
-			r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, enc, id)
+		_, err = db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, cpu_max=?, check_xmrig=?, ssh_password_enc=? WHERE id=?`,
+			r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), enc, id)
 		return err
 	}
-	_, err := db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=? WHERE id=?`,
-		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, id)
+	_, err := db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, cpu_max=?, check_xmrig=? WHERE id=?`,
+		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), id)
 	return err
 }
 
@@ -344,6 +362,39 @@ func effectiveSSHPassword(cfg *Config) string {
 // 外部中止通道——调度层只靠 deploy_paused 标记控制「是否继续派发新机器」，
 // 已经调用 runExec 的机器不受干扰，会一直跑到成功/超时自然结束。
 
+// cpuConfirmState 记录某台机器连续低 CPU 有效读数的确认进度（仅调度协程访问）。
+type cpuConfirmState struct {
+	lastSeen int64
+	count    int
+}
+
+// cpuLowConfirmed 判定内存态实时 CPU 是否满足「有效读数 + 低于门槛 + 连续 2 次不同上报」：
+//   - cpuMax <= 0：不启用 CPU 门槛（旧规则行为不变）；
+//   - a.CPU < 0.5%：视为首次采样/采样失败产生的假 0% 读数，直接排除并清零确认进度；
+//   - a.CPU >= cpuMax：不低于门槛，清零确认进度；
+//   - 同一 last_seen 不重复计数，必须收到新的上报才算一次确认；
+//   - 连续 deployCPUConfirmCount 次有效低 CPU 上报后返回 true，并清空状态。
+func cpuLowConfirmed(a AgentRow, cpuMax float64, st cpuConfirmState) (bool, cpuConfirmState) {
+	if cpuMax <= 0 || !a.Online {
+		return false, cpuConfirmState{}
+	}
+	if a.CPU < deployCPUValidMin || a.CPU >= cpuMax {
+		return false, cpuConfirmState{}
+	}
+	if a.LastSeen <= st.lastSeen {
+		if st.count == 0 {
+			return false, cpuConfirmState{lastSeen: a.LastSeen, count: 1}
+		}
+		return false, st
+	}
+	st.count++
+	st.lastSeen = a.LastSeen
+	if st.count < deployCPUConfirmCount {
+		return false, st
+	}
+	return true, cpuConfirmState{}
+}
+
 // runDeployScheduler 自动部署调度器：每 10s 扫描启用规则，对源分组内「待部署且在线」的机器
 // 并发下发部署命令；成功(exit 0)→移到目标分组并标记 done；失败/超时→移到失败分组并标记 failed。
 // 用内存 in-flight 集防止同一台被重复捞取；进程重启后 pending 机器会重新部署（命令应幂等）。
@@ -358,6 +409,7 @@ func effectiveSSHPassword(cfg *Config) string {
 //   - 因此「停止自动部署」是优雅的：只让还在跑的完成，不再开新机器，不留下半截 pending。
 func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 	inFlight := make(map[string]struct{})
+	cpuConfirm := make(map[string]cpuConfirmState)
 	var mu sync.Mutex
 	if strings.TrimSpace(os.Getenv(deployKeyEnv)) == "" {
 		log.Printf("[deploy] 未设置 %s，将使用/自动生成持久化密钥文件 %s", deployKeyEnv, deployKeyFilePath())
@@ -423,6 +475,16 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 			}
 			log.Printf("[deploy] 规则 %d(%s) 命中候选 %d 台: %v", rule.ID, rule.Name, len(cands), cands)
 
+			// CPU 门槛只认内存态实时 CPU（数据库心跳落库节流 60s，CPU 最多滞后 60s）。
+			// 仅当规则启用 cpu_max 时才取快照，避免无门槛规则多一次 O(N) 开销。
+			var liveByUUID map[string]AgentRow
+			if rule.CPUMax > 0 {
+				liveByUUID = make(map[string]AgentRow)
+				for _, a := range live.Snapshot() {
+					liveByUUID[a.UUID] = a
+				}
+			}
+
 			// semaphore 容量兜底：并发值若缺失/非法（≤0）至少给 1，
 			// 否则 make(chan,0) 会变成无缓冲 channel，sem<- 永久阻塞 → wg.Wait 永不返回 → ticker 冻结。
 			cap := rule.Concurrency
@@ -435,6 +497,26 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 				// 细粒度复检：派发前若被暂停，不再向新机器下发（已下发在途的让它跑完）
 				if isPaused() {
 					break
+				}
+				// CPU 门槛：连续 2 次有效低 CPU 上报才进入派发；异常 0% 与高于门槛的机器清掉确认进度
+				if rule.CPUMax > 0 {
+					ckey := strconv.FormatInt(rule.ID, 10) + "\x00" + uuid
+					a, ok := liveByUUID[uuid]
+					if !ok {
+						delete(cpuConfirm, ckey)
+						continue
+					}
+					pass, next := cpuLowConfirmed(a, rule.CPUMax, cpuConfirm[ckey])
+					if !pass {
+						if next.count > 0 {
+							cpuConfirm[ckey] = next
+						} else {
+							delete(cpuConfirm, ckey)
+						}
+						continue
+					}
+					delete(cpuConfirm, ckey)
+					log.Printf("[deploy] 规则 %d(%s) 机器 %s 连续 %d 次低 CPU 有效读数确认通过（cpu=%.2f%%, 门槛=%.2f%%）", rule.ID, rule.Name, uuid, deployCPUConfirmCount, a.CPU, rule.CPUMax)
 				}
 				mu.Lock()
 				if _, ok := inFlight[uuid]; ok {
@@ -469,6 +551,42 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 					agent := hub.findAgent(u)
 					if agent == nil {
 						return // 离线，下一轮再试
+					}
+
+					// 部署前挖矿进程检查：有 xmrig 就跳过部署（不标成功/失败、不移组、不改 deploy_state）。
+					// 查询超时或异常退出码一律跳过，宁可漏不可误伤正在挖矿的机器。
+					if rule.CheckXmrig {
+						chkTimeout := 10 * time.Second
+						chkCh := make(chan ExecResult, 1)
+						go func() {
+							defer func() {
+								if r := recover(); r != nil {
+									log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查 panic: %v", rule.ID, u, r)
+									chkCh <- ExecResult{UUID: u, Status: "error", Error: "xmrig 检查内部错误"}
+								}
+							}()
+							chkCh <- runExec(agent, u, deployXmrigCheckCmd, chkTimeout)
+						}()
+						var chk ExecResult
+						select {
+						case chk = <-chkCh:
+						case <-time.After(chkTimeout + 5*time.Second):
+							log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查硬超时，跳过部署", rule.ID, u)
+							return
+						}
+						if chk.Status != "ok" {
+							log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查失败(%s)，跳过部署", rule.ID, u, chk.Error)
+							return
+						}
+						if chk.ExitCode == 0 {
+							log.Printf("[deploy] 规则 %d(%s) 机器 %s 检测到 xmrig 进程（%s），跳过部署", rule.ID, rule.Name, u, strings.TrimSpace(chk.Stdout))
+							return
+						}
+						if chk.ExitCode != 1 {
+							log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查退出码异常(%d)，跳过部署", rule.ID, u, chk.ExitCode)
+							return
+						}
+						log.Printf("[deploy] 规则 %d 机器 %s 未发现 xmrig，允许部署", rule.ID, u)
 					}
 
 					// 用带硬超时的 goroutine 包裹 runExec：即便某次下发在底层（如 safeWrite）
@@ -597,6 +715,9 @@ type deployRuleReq struct {
 	Concurrency  int      `json:"concurrency"`
 	Timeout      int      `json:"timeout"`
 	Password     string   `json:"password"`
+	// 用指针区分「未传」与「显式传 0/false」，保证 PATCH 局部更新（如切换启用）不会误清配置。
+	CPUMax     *float64 `json:"cpu_max"`
+	CheckXmrig *bool    `json:"check_xmrig"`
 }
 
 func deployRulesListHandler(db *sql.DB) http.HandlerFunc {
@@ -622,6 +743,10 @@ func deployRulesCreateHandler(db *sql.DB) http.HandlerFunc {
 			http.Error(w, "bad request（命令与密码必填）", http.StatusBadRequest)
 			return
 		}
+		if req.CPUMax != nil && (*req.CPUMax < 0 || *req.CPUMax > 100) {
+			http.Error(w, "bad request（CPU 上限需在 0~100 之间）", http.StatusBadRequest)
+			return
+		}
 		rule := &DeployRule{
 			Name:         req.Name,
 			SourceGroups: req.SourceGroups,
@@ -631,6 +756,10 @@ func deployRulesCreateHandler(db *sql.DB) http.HandlerFunc {
 			Enabled:      req.Enabled,
 			Concurrency:  req.Concurrency,
 			Timeout:      req.Timeout,
+			CheckXmrig:   req.CheckXmrig != nil && *req.CheckXmrig,
+		}
+		if req.CPUMax != nil {
+			rule.CPUMax = *req.CPUMax
 		}
 		if err := CreateDeployRule(db, rule, req.Password); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -683,6 +812,16 @@ func deployRulesUpdateHandler(db *sql.DB) http.HandlerFunc {
 		}
 		if req.Timeout > 0 {
 			rule.Timeout = req.Timeout
+		}
+		if req.CPUMax != nil {
+			if *req.CPUMax < 0 || *req.CPUMax > 100 {
+				http.Error(w, "bad request（CPU 上限需在 0~100 之间）", http.StatusBadRequest)
+				return
+			}
+			rule.CPUMax = *req.CPUMax
+		}
+		if req.CheckXmrig != nil {
+			rule.CheckXmrig = *req.CheckXmrig
 		}
 		var pw *string
 		if req.Password != "" {

@@ -135,6 +135,8 @@ func InitDB(path string) (*sql.DB, error) {
 			timeout INTEGER DEFAULT 60,
 			ssh_password_enc TEXT DEFAULT '',
 			success_keywords TEXT DEFAULT '',
+			cpu_max REAL DEFAULT 0,
+			check_xmrig INTEGER DEFAULT 0,
 			created_at INTEGER DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS kv (
@@ -187,6 +189,9 @@ func InitDB(path string) (*sql.DB, error) {
 	db.Exec(`ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'`)
 	// 自动部署：每台机器的部署状态（pending 待部署 / done 已成功 / failed 已失败）
 	db.Exec(`ALTER TABLE agents ADD COLUMN deploy_state TEXT DEFAULT 'pending'`)
+	// 自动部署增强：CPU 上限门槛与部署前 xmrig 进程检查（旧库幂等补列，默认 0 保持原行为）
+	db.Exec(`ALTER TABLE deploy_rules ADD COLUMN cpu_max REAL DEFAULT 0`)
+	db.Exec(`ALTER TABLE deploy_rules ADD COLUMN check_xmrig INTEGER DEFAULT 0`)
 	return db, nil
 }
 

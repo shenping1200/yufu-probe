@@ -311,3 +311,94 @@ func TestDeployRulePartialUpdate(t *testing.T) {
 
 // newmux 创建一个干净的 gorilla/mux router（供单测使用）
 func newmux() *mux.Router { return mux.NewRouter() }
+
+func TestCPULowConfirmed(t *testing.T) {
+	const maxCPU = 15.0
+	mk := func(cpu float64, seen int64) AgentRow {
+		return AgentRow{UUID: "u1", Online: true, CPU: cpu, LastSeen: seen}
+	}
+	var st cpuConfirmState
+	var ok bool
+
+	// 异常假 0% 读数必须排除，且不清零以外的误计数
+	for _, bad := range []float64{0, -1, 0.2, 0.49, 15, 99} {
+		ok, st = cpuLowConfirmed(mk(bad, 100), maxCPU, st)
+		if ok || st.count != 0 {
+			t.Fatalf("cpu=%v 应被排除且确认计数归零，实际 ok=%v st=%+v", bad, ok, st)
+		}
+	}
+
+	// 第一次有效低 CPU 上报 → 只记 1 次，不部署
+	ok, st = cpuLowConfirmed(mk(3.2, 100), maxCPU, st)
+	if ok || st.count != 1 || st.lastSeen != 100 {
+		t.Fatalf("第 1 次低 CPU 应仅记录不部署，实际 ok=%v st=%+v", ok, st)
+	}
+	// 同一 last_seen 重复读到 → 不重复计数
+	ok, st = cpuLowConfirmed(mk(2.1, 100), maxCPU, st)
+	if ok || st.count != 1 {
+		t.Fatalf("同一上报不应重复计数，实际 ok=%v st=%+v", ok, st)
+	}
+	// 中间出现 0% 异常读数 → 确认进度清零
+	ok, st = cpuLowConfirmed(mk(0, 110), maxCPU, st)
+	if ok || st.count != 0 {
+		t.Fatalf("异常读数应清零确认进度，实际 ok=%v st=%+v", ok, st)
+	}
+	// 重新连续 2 次不同上报
+	ok, st = cpuLowConfirmed(mk(0.5, 200), maxCPU, st)
+	if ok || st.count != 1 {
+		t.Fatalf("0.5%% 应算有效读数，实际 ok=%v st=%+v", ok, st)
+	}
+	ok, st = cpuLowConfirmed(mk(4.8, 210), maxCPU, st)
+	if !ok || st.count != 0 {
+		t.Fatalf("连续 2 次有效低 CPU 应通过并清零状态，实际 ok=%v st=%+v", ok, st)
+	}
+	// cpu_max=0 表示不启用 CPU 门槛
+	ok, _ = cpuLowConfirmed(mk(95, 300), 0, cpuConfirmState{})
+	if ok {
+		t.Fatal("cpu_max=0 应不触发 CPU 门槛")
+	}
+}
+
+func TestDeployRuleCPUAndXmrigFields(t *testing.T) {
+	os.Setenv(deployKeyEnv, "test-key-123")
+	defer os.Unsetenv(deployKeyEnv)
+	db := testDB(t)
+	r := &DeployRule{
+		Name: "cpu-xmrig", SourceGroups: []string{"g1"}, Command: "echo ok",
+		Enabled: true, CPUMax: 12.5, CheckXmrig: true,
+	}
+	if err := CreateDeployRule(db, r, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	rules, _ := ListDeployRules(db)
+	if len(rules) != 1 || rules[0].CPUMax != 12.5 || !rules[0].CheckXmrig {
+		t.Fatalf("新建规则未保存 cpu_max/check_xmrig: %+v", rules)
+	}
+	id := rules[0].ID
+	router := newmux()
+	router.Handle("/api/deploy-rules/{id}", deployRulesUpdateHandler(db))
+
+	// 只发 enabled=false，不得清掉 cpu_max / check_xmrig
+	body, _ := json.Marshal(map[string]any{"enabled": false})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("PATCH", fmt.Sprintf("/api/deploy-rules/%d", id), bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH 应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	got, _ := GetDeployRuleByID(db, id)
+	if got.CPUMax != 12.5 || !got.CheckXmrig {
+		t.Fatalf("局部更新误清 cpu_max/check_xmrig: %+v", got)
+	}
+
+	// 显式置 0 / false 才能关闭
+	body2, _ := json.Marshal(map[string]any{"cpu_max": 0, "check_xmrig": false})
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, httptest.NewRequest("PATCH", fmt.Sprintf("/api/deploy-rules/%d", id), bytes.NewReader(body2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("PATCH 应 200，实际 %d: %s", rec2.Code, rec2.Body.String())
+	}
+	got2, _ := GetDeployRuleByID(db, id)
+	if got2.CPUMax != 0 || got2.CheckXmrig {
+		t.Fatalf("显式关闭失败: %+v", got2)
+	}
+}

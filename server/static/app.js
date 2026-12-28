@@ -2022,6 +2022,8 @@ function renderDeployList(wrap, rules, refresh) {
       '<b>' + escapeHtml(r.name || '(未命名)') + '</b>' +
       '<span class="deploy-tags">源: ' + escapeHtml(src) + ' → 成功: ' + escapeHtml(r.target_group || '（不变）') +
       ' / 失败: ' + escapeHtml(r.fail_group || '（不变）') + '</span>' +
+      '<span class="deploy-tags">门槛: ' + (r.cpu_max > 0 ? ('CPU &lt; ' + r.cpu_max + '%（连续 2 次有效读数，排除 0%）') : '不限 CPU') +
+      ' · 部署前检查 xmrig: ' + (r.check_xmrig ? '开（有进程则跳过）' : '关') + '</span>' +
       '<span class="deploy-state">' + (r.enabled ? '✅启用' : '⏸停用') + '</span>';
     const acts = document.createElement('div');
     acts.className = 'deploy-acts';
@@ -2069,6 +2071,11 @@ function openDeployRuleForm(rule) {
       '<label>并发数<input class="gp-input gp-num" id="drConc" type="number" value="50" min="1" max="200"></label>' +
       '<label>超时(秒)<input class="gp-input gp-num" id="drTimeout" type="number" value="60" min="5" max="600"></label>' +
     '</div>' +
+    '<div class="gp-row">' +
+      '<label>CPU 上限(%) · 0=不限<input class="gp-input gp-num" id="drCpuMax" type="number" value="0" min="0" max="100" step="0.5"></label>' +
+      '<label class="dr-enable"><input type="checkbox" id="drXmrig"> 部署前检查 xmrig（有进程则跳过）</label>' +
+    '</div>' +
+    '<div class="gp-hint">CPU 门槛只认内存实时读数：排除 0% 等异常值（&lt;0.5%），须连续 2 次不同上报低于上限才部署；勾选 xmrig 后，部署前会先查挖矿进程，有则跳过、不动机器。</div>' +
     '<label>Web SSH 密码<input class="gp-input" id="drPw" type="password" placeholder="' + (isEdit ? '（留空保留原密码）' : '必填') + '"></label>' +
     '<label class="dr-enable"><input type="checkbox" id="drEnabled" checked> 启用此规则</label>';
   m.box.insertBefore(form, m.box.querySelector('.gp-actions'));
@@ -2102,6 +2109,8 @@ function openDeployRuleForm(rule) {
     form.querySelector('#drFail').value = rule.fail_group || '';
     form.querySelector('#drConc').value = rule.concurrency || 50;
     form.querySelector('#drTimeout').value = rule.timeout || 60;
+    form.querySelector('#drCpuMax').value = rule.cpu_max || 0;
+    form.querySelector('#drXmrig').checked = !!rule.check_xmrig;
     form.querySelector('#drEnabled').checked = rule.enabled;
   }
 
@@ -2120,6 +2129,8 @@ function openDeployRuleForm(rule) {
       fail_group: form.querySelector('#drFail').value,
       concurrency: parseInt(form.querySelector('#drConc').value, 10) || 50,
       timeout: parseInt(form.querySelector('#drTimeout').value, 10) || 60,
+      cpu_max: parseFloat(form.querySelector('#drCpuMax').value) || 0,
+      check_xmrig: form.querySelector('#drXmrig').checked,
       enabled: form.querySelector('#drEnabled').checked,
       password: pw,
     };
