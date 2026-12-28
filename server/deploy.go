@@ -39,6 +39,10 @@ const deployCPUValidMin = 0.5
 // pgrep -x xmrig 退出码：0=存在挖矿进程（跳过部署），1=无该进程（允许部署），>1=异常（跳过）。
 const deployXmrigCheckCmd = "pgrep -x xmrig"
 
+// deploySelfHealCooldown 自愈模式下同一台机器两次部署之间的最小冷却时间。
+// 防止部署命令刚结束、挖矿还没起来时，下一轮扫描又因为 CPU 低而立刻重复部署。
+const deploySelfHealCooldown = 60 * time.Second
+
 // deployKeyFileRel 未设置环境变量时，密钥持久化文件的默认相对路径。
 // 相对容器工作目录（/app），落在数据卷 /app/data 内，重启或重建容器都不会丢。
 const deployKeyFileRel = "data/.deploy_key"
@@ -168,7 +172,12 @@ type DeployRule struct {
 	// >0 时仅当内存态实时 CPU 为有效读数（>=0.5%）且低于该值，并连续 deployCPUConfirmCount 次确认后才部署。
 	CPUMax float64 `json:"cpu_max"`
 	// CheckXmrig：部署前是否通过 Web SSH 执行 pgrep -x xmrig；发现挖矿进程则跳过部署。
-	CheckXmrig  bool   `json:"check_xmrig"`
+	CheckXmrig bool `json:"check_xmrig"`
+	// SelfHeal：自愈模式（允许同一台机器反复触发部署）。
+	// 开启后：忽略 done 终态、不移组、不改 deploy_state；仅靠 CPU 门槛 + xmrig 检查
+	// 判断机器是否需要补部署，并带 deploySelfHealCooldown 冷却，适合「掉线/重启后自动补挖矿」。
+	// 必须同时设置 cpu_max > 0，否则会全量反复部署。
+	SelfHeal    bool   `json:"self_heal"`
 	CreatedAt   int64  `json:"created_at"`
 	HasPassword bool   `json:"has_password"`
 	pwEnc       string // 内部：加密后的密码，不对外序列化
@@ -181,13 +190,26 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+func selfHealTag(on bool) string {
+	if on {
+		return "【自愈】"
+	}
+	return ""
+}
+
+// selfHealReady 判断某台机器在自愈模式下是否已过冷却期，允许再次补部署。
+func selfHealReady(key string, cooldown map[string]time.Time, now time.Time) bool {
+	until, ok := cooldown[key]
+	return !ok || !now.Before(until)
+}
+
 // GetDeployRuleByID 按 ID 加载单条规则（含密码密文，供 update handler 做 partial merge 用）
 func GetDeployRuleByID(db *sql.DB, id int64) (*DeployRule, error) {
 	var r DeployRule
 	var src, enc sql.NullString
-	var enabled, conc, xmrig int
-	err := db.QueryRow(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords, cpu_max, check_xmrig FROM deploy_rules WHERE id=?`, id).
-		Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords, &r.CPUMax, &xmrig)
+	var enabled, conc, xmrig, selfHeal int
+	err := db.QueryRow(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords, cpu_max, check_xmrig, self_heal FROM deploy_rules WHERE id=?`, id).
+		Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords, &r.CPUMax, &xmrig, &selfHeal)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +225,7 @@ func GetDeployRuleByID(db *sql.DB, id int64) (*DeployRule, error) {
 		r.Timeout = 60
 	}
 	r.CheckXmrig = xmrig != 0
+	r.SelfHeal = selfHeal != 0
 	r.HasPassword = strings.TrimSpace(enc.String) != ""
 	r.pwEnc = enc.String
 	return &r, nil
@@ -210,7 +233,7 @@ func GetDeployRuleByID(db *sql.DB, id int64) (*DeployRule, error) {
 
 // ListDeployRules 返回全部规则（不含密码密文，仅给 has_password 标记）
 func ListDeployRules(db *sql.DB) ([]DeployRule, error) {
-	rows, err := db.Query(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords, cpu_max, check_xmrig FROM deploy_rules ORDER BY id`)
+	rows, err := db.Query(`SELECT id, name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, created_at, ssh_password_enc, success_keywords, cpu_max, check_xmrig, self_heal FROM deploy_rules ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -219,8 +242,8 @@ func ListDeployRules(db *sql.DB) ([]DeployRule, error) {
 	for rows.Next() {
 		var r DeployRule
 		var src, enc sql.NullString
-		var enabled, conc, xmrig int
-		if err := rows.Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords, &r.CPUMax, &xmrig); err != nil {
+		var enabled, conc, xmrig, selfHeal int
+		if err := rows.Scan(&r.ID, &r.Name, &src, &r.Command, &r.TargetGroup, &r.FailGroup, &enabled, &conc, &r.Timeout, &r.CreatedAt, &enc, &r.SuccessKeywords, &r.CPUMax, &xmrig, &selfHeal); err != nil {
 			return nil, err
 		}
 		if src.Valid && src.String != "" {
@@ -235,6 +258,7 @@ func ListDeployRules(db *sql.DB) ([]DeployRule, error) {
 			r.Timeout = 60
 		}
 		r.CheckXmrig = xmrig != 0
+		r.SelfHeal = selfHeal != 0
 		r.HasPassword = strings.TrimSpace(enc.String) != ""
 		r.pwEnc = enc.String
 		out = append(out, r)
@@ -255,8 +279,8 @@ func CreateDeployRule(db *sql.DB, r *DeployRule, password string) error {
 	if r.Timeout <= 0 {
 		r.Timeout = 60
 	}
-	_, err = db.Exec(`INSERT INTO deploy_rules (name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, ssh_password_enc, success_keywords, cpu_max, check_xmrig, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, enc, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), time.Now().Unix())
+	_, err = db.Exec(`INSERT INTO deploy_rules (name, source_groups, command, target_group, fail_group, enabled, concurrency, timeout, ssh_password_enc, success_keywords, cpu_max, check_xmrig, self_heal, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, enc, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), boolToInt(r.SelfHeal), time.Now().Unix())
 	return err
 }
 
@@ -274,12 +298,12 @@ func UpdateDeployRule(db *sql.DB, id int64, r *DeployRule, password *string) err
 		if err != nil {
 			return err
 		}
-		_, err = db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, cpu_max=?, check_xmrig=?, ssh_password_enc=? WHERE id=?`,
-			r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), enc, id)
+		_, err = db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, cpu_max=?, check_xmrig=?, self_heal=?, ssh_password_enc=? WHERE id=?`,
+			r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), boolToInt(r.SelfHeal), enc, id)
 		return err
 	}
-	_, err := db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, cpu_max=?, check_xmrig=? WHERE id=?`,
-		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), id)
+	_, err := db.Exec(`UPDATE deploy_rules SET name=?, source_groups=?, command=?, target_group=?, fail_group=?, enabled=?, concurrency=?, timeout=?, success_keywords=?, cpu_max=?, check_xmrig=?, self_heal=? WHERE id=?`,
+		r.Name, string(sg), r.Command, r.TargetGroup, r.FailGroup, boolToInt(r.Enabled), r.Concurrency, r.Timeout, r.SuccessKeywords, r.CPUMax, boolToInt(r.CheckXmrig), boolToInt(r.SelfHeal), id)
 	return err
 }
 
@@ -307,11 +331,12 @@ func resetDeployState(db *sql.DB, uuid string) error {
 }
 
 // pendingDeployUUIDs 返回「处于源分组、且在线」的待部署机器 uuid 列表。
-// 仅排除 deploy_state='done'（已成功部署，不应重复部署）；
-// 不再排除 'failed' —— 这样当某条规则的源分组显式指向失败组（或机器被标 failed 后仍在源组内）时，
+// includeDone=false（普通规则）：排除 deploy_state='done'（已成功部署，不应重复部署）；
+// 不排除 'failed' —— 这样当某条规则的源分组显式指向失败组（或机器被标 failed 后仍在源组内）时，
 // 调度器会把它当作候选重新尝试部署，支持「重试失败机器」。
-// （failed 机器若再次失败会被移入失败组并重新标 failed；只要失败组≠源组就不会无限重试。）
-func pendingDeployUUIDs(db *sql.DB, sources []string) ([]string, error) {
+// includeDone=true（自愈规则）：不按 deploy_state 过滤，让同一台机器以后再次掉线/重启时
+// 仍能被重新发现并补部署；由 CPU 门槛 + xmrig 检查 + 冷却时间控制是否真的执行。
+func pendingDeployUUIDs(db *sql.DB, sources []string, includeDone bool) ([]string, error) {
 	if len(sources) == 0 {
 		return nil, nil
 	}
@@ -321,7 +346,11 @@ func pendingDeployUUIDs(db *sql.DB, sources []string) ([]string, error) {
 	for i, s := range sources {
 		args[i] = s
 	}
-	rows, err := db.Query(`SELECT uuid FROM agents WHERE group_name IN (`+ph+`) AND (deploy_state IS NULL OR deploy_state != 'done') AND online=1`, args...)
+	q := `SELECT uuid FROM agents WHERE group_name IN (` + ph + `) AND online=1`
+	if !includeDone {
+		q += ` AND (deploy_state IS NULL OR deploy_state != 'done')`
+	}
+	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -410,6 +439,8 @@ func cpuLowConfirmed(a AgentRow, cpuMax float64, st cpuConfirmState) (bool, cpuC
 func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 	inFlight := make(map[string]struct{})
 	cpuConfirm := make(map[string]cpuConfirmState)
+	// 自愈模式冷却：key 同 cpuConfirm（规则ID + "\x00" + uuid），仅调度协程读写，无数据竞争。
+	selfHealCooldown := make(map[string]time.Time)
 	var mu sync.Mutex
 	if strings.TrimSpace(os.Getenv(deployKeyEnv)) == "" {
 		log.Printf("[deploy] 未设置 %s，将使用/自动生成持久化密钥文件 %s", deployKeyEnv, deployKeyFilePath())
@@ -464,7 +495,7 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 				log.Printf("[deploy] 规则 %d(%s) 未配置 Web SSH 密码或密码不符，跳过（请在规则中填入正确的 Web SSH 密码，或先在 server.yaml 设置 ssh_password）", rule.ID, rule.Name)
 				continue
 			}
-			cands, err := pendingDeployUUIDs(db, rule.SourceGroups)
+			cands, err := pendingDeployUUIDs(db, rule.SourceGroups, rule.SelfHeal)
 			if err != nil {
 				log.Printf("[deploy] 规则 %d 查询候选失败: %v", rule.ID, err)
 				continue
@@ -473,7 +504,7 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 			if len(cands) == 0 {
 				continue
 			}
-			log.Printf("[deploy] 规则 %d(%s) 命中候选 %d 台: %v", rule.ID, rule.Name, len(cands), cands)
+			log.Printf("[deploy] 规则 %d(%s)%s 命中候选 %d 台: %v", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), len(cands), cands)
 
 			// CPU 门槛只认内存态实时 CPU（数据库心跳落库节流 60s，CPU 最多滞后 60s）。
 			// 仅当规则启用 cpu_max 时才取快照，避免无门槛规则多一次 O(N) 开销。
@@ -498,9 +529,13 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 				if isPaused() {
 					break
 				}
+				ckey := strconv.FormatInt(rule.ID, 10) + "\x00" + uuid
+				// 自愈模式冷却：避免刚部署完、挖矿还没起来时下一轮又重复部署
+				if rule.SelfHeal && !selfHealReady(ckey, selfHealCooldown, time.Now()) {
+					continue
+				}
 				// CPU 门槛：连续 2 次有效低 CPU 上报才进入派发；异常 0% 与高于门槛的机器清掉确认进度
 				if rule.CPUMax > 0 {
-					ckey := strconv.FormatInt(rule.ID, 10) + "\x00" + uuid
 					a, ok := liveByUUID[uuid]
 					if !ok {
 						delete(cpuConfirm, ckey)
@@ -516,7 +551,11 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 						continue
 					}
 					delete(cpuConfirm, ckey)
-					log.Printf("[deploy] 规则 %d(%s) 机器 %s 连续 %d 次低 CPU 有效读数确认通过（cpu=%.2f%%, 门槛=%.2f%%）", rule.ID, rule.Name, uuid, deployCPUConfirmCount, a.CPU, rule.CPUMax)
+					log.Printf("[deploy] 规则 %d(%s)%s 机器 %s 连续 %d 次低 CPU 有效读数确认通过（cpu=%.2f%%, 门槛=%.2f%%）", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), uuid, deployCPUConfirmCount, a.CPU, rule.CPUMax)
+				}
+				// 自愈模式：派发即写入冷却（覆盖执行期间 + 结束后 60s），仅调度协程访问
+				if rule.SelfHeal {
+					selfHealCooldown[ckey] = time.Now().Add(deploySelfHealCooldown)
 				}
 				mu.Lock()
 				if _, ok := inFlight[uuid]; ok {
@@ -648,6 +687,15 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 								log.Printf("[deploy] 规则 %d 机器 %s 状态更新 panic: %v", rule.ID, u, r)
 							}
 						}()
+						if rule.SelfHeal {
+							// 自愈模式：不移组、不改 deploy_state，机器留在源分组里持续被监控
+							if success {
+								log.Printf("[deploy] 规则 %d(%s)【自愈】机器 %s 补部署成功（不移组、不改状态，冷却 %s）", rule.ID, rule.Name, u, deploySelfHealCooldown)
+							} else {
+								log.Printf("[deploy] 规则 %d(%s)【自愈】机器 %s 补部署失败: status=%s exit=%d err=%s stdout=%s（不移组、不改状态，冷却后重试）", rule.ID, rule.Name, u, res.Status, res.ExitCode, res.Error, res.Stdout)
+							}
+							return
+						}
 						if success {
 							if rule.TargetGroup != "" {
 								if err := SetAgentGroup(db, u, rule.TargetGroup); err != nil {
@@ -677,7 +725,9 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 						log.Printf("[deploy] 规则 %d 机器 %s 状态更新超出硬超时（放弃）", rule.ID, u)
 					}
 
-					atomic.StoreInt32(&changed, 1)
+					if !rule.SelfHeal {
+						atomic.StoreInt32(&changed, 1)
+					}
 				}(uuid)
 			}
 			wg.Wait()
@@ -718,6 +768,7 @@ type deployRuleReq struct {
 	// 用指针区分「未传」与「显式传 0/false」，保证 PATCH 局部更新（如切换启用）不会误清配置。
 	CPUMax     *float64 `json:"cpu_max"`
 	CheckXmrig *bool    `json:"check_xmrig"`
+	SelfHeal   *bool    `json:"self_heal"`
 }
 
 func deployRulesListHandler(db *sql.DB) http.HandlerFunc {
@@ -757,9 +808,14 @@ func deployRulesCreateHandler(db *sql.DB) http.HandlerFunc {
 			Concurrency:  req.Concurrency,
 			Timeout:      req.Timeout,
 			CheckXmrig:   req.CheckXmrig != nil && *req.CheckXmrig,
+			SelfHeal:     req.SelfHeal != nil && *req.SelfHeal,
 		}
 		if req.CPUMax != nil {
 			rule.CPUMax = *req.CPUMax
+		}
+		if rule.SelfHeal && rule.CPUMax <= 0 {
+			http.Error(w, "bad request（自愈模式必须先设置 CPU 上限，避免全量反复部署）", http.StatusBadRequest)
+			return
 		}
 		if err := CreateDeployRule(db, rule, req.Password); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -822,6 +878,13 @@ func deployRulesUpdateHandler(db *sql.DB) http.HandlerFunc {
 		}
 		if req.CheckXmrig != nil {
 			rule.CheckXmrig = *req.CheckXmrig
+		}
+		if req.SelfHeal != nil {
+			rule.SelfHeal = *req.SelfHeal
+		}
+		if rule.SelfHeal && rule.CPUMax <= 0 {
+			http.Error(w, "bad request（自愈模式必须先设置 CPU 上限，避免全量反复部署）", http.StatusBadRequest)
+			return
 		}
 		var pw *string
 		if req.Password != "" {

@@ -122,7 +122,7 @@ func TestPendingDeployUUIDs(t *testing.T) {
 	insert("a5", "g1", 1, "failed")  // g1+失败 → 选中（支持重试失败机器）
 	insert("a6", "g2", 1, "pending") // g2（非源分组）→ 排除
 
-	got, err := pendingDeployUUIDs(db, []string{"", "g1"})
+	got, err := pendingDeployUUIDs(db, []string{"", "g1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,14 +143,14 @@ func TestDeployStateIdempotent(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO agents (uuid, group_name, online, deploy_state, last_seen) VALUES ('x','',1,'pending',1)`); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := pendingDeployUUIDs(db, []string{""})
+	got, _ := pendingDeployUUIDs(db, []string{""}, false)
 	if len(got) != 1 {
 		t.Fatal("初始应为待部署")
 	}
 	if err := setDeployState(db, "x", "done"); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = pendingDeployUUIDs(db, []string{""})
+	got, _ = pendingDeployUUIDs(db, []string{""}, false)
 	if len(got) != 0 {
 		t.Fatal("标记为 done 后不应再被选中（幂等，防重复部署）")
 	}
@@ -162,14 +162,14 @@ func TestResetDeployState(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 标记为 done 后不应被选中
-	if got, _ := pendingDeployUUIDs(db, []string{""}); len(got) != 0 {
+	if got, _ := pendingDeployUUIDs(db, []string{""}, false); len(got) != 0 {
 		t.Fatal("done 状态不应被选中")
 	}
 	// 管理员把机器改分组时（resetDeployState）应清空终态，使其重新成为待部署
 	if err := resetDeployState(db, "x"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := pendingDeployUUIDs(db, []string{""}); len(got) != 1 {
+	if got, _ := pendingDeployUUIDs(db, []string{""}, false); len(got) != 1 {
 		t.Fatal("resetDeployState 后机器应重新成为待部署（可被自动部署规则接管）")
 	}
 }
