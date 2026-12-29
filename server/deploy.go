@@ -657,25 +657,9 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 					// 因此这里不会再收到 aborted 状态；在途机器一定以 ok/error/timeout 自然收尾，
 					// 并按成功/失败正常落库（done/failed）。无需为「被中止」做特殊跳过。
 
-					success := res.Status == "ok" && res.ExitCode == 0
-
-					// 实验特性：成功判定关键词。规则配置了 success_keywords 时，要求部署输出(Stdout)
-					// 同时包含全部关键词（逗号分隔）才判成功；否则判失败。
-					// 这专门治"脚本恒 exit 0、但 xmrig 等服务未必真起来"的快部署假成功。
-					// success_keywords 为空时完全走老逻辑（退出码+超时），不影响任何现有规则。
-					if success && rule.SuccessKeywords != "" {
-						for _, kw := range strings.Split(rule.SuccessKeywords, ",") {
-							kw = strings.TrimSpace(kw)
-							if kw == "" {
-								continue
-							}
-							if !strings.Contains(res.Stdout, kw) {
-								success = false
-								log.Printf("[deploy] 规则 %d 机器 %s 输出缺少成功关键词 %q，判失败（status=%s exit=%d）", rule.ID, u, kw, res.Status, res.ExitCode)
-								break
-							}
-						}
-					}
+					// 统一成功判定：兼容老版本退出码 + success_keywords；
+					// 识别到 CF 中继版挖矿脚本时额外校验矿池 new job 与进程 PID。
+					success := deploySuccess(res, rule.SuccessKeywords)
 
 					// 状态更新同样置于硬超时保护下：DB 写入或 live 变更若意外挂起，
 					// 最多 20s 后放弃，保证 wg.Done 必然执行、循环不会冻结。
