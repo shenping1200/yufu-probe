@@ -30,8 +30,8 @@ $LogFile     = Join-Path $InstallDir 'install.log'
 
 function Info($m) { Write-Host "[INFO] $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "[OK]   $m" -ForegroundColor Green }
-# NEVER call exit here: under "iwr | iex", exit closes the whole PowerShell window
-# immediately and the user cannot read the error. throw stops the script only.
+function Warn($m) { Write-Host "[WARN] $m" -ForegroundColor Yellow }
+# NEVER call exit here: under "iwr | iex", exit closes the whole PowerShell window.
 function Err($m) {
     Write-Host "[ERR]  $m" -ForegroundColor Red
     Write-Host "[HINT] Installer stopped; this window stays open so you can read the message." -ForegroundColor Yellow
@@ -39,6 +39,11 @@ function Err($m) {
 }
 function Log($m) {
     try { Add-Content -Path $LogFile -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch {}
+}
+# sc.exe / native commands may return non-zero codes that should not abort the installer.
+function Run-Quiet($exe, $argList) {
+    try { & $exe @argList 2>$null | Out-Null } catch { return -1 }
+    return $LASTEXITCODE
 }
 
 function Get-File($url, $out) {
@@ -64,6 +69,7 @@ try {
     if (-not $admin) { Err 'Run PowerShell as Administrator first (right-click -> Run as administrator), then re-run the install command.' }
     if ([string]::IsNullOrWhiteSpace($Server)) { $Server = 'wss://probe.shenping120.de5.net' }
     if ([string]::IsNullOrWhiteSpace($Token))  { Err 'Missing -Token (or environment variable YUFU_TOKEN).' }
+    if ($Token -match '[<>]') { Err 'Token looks like a placeholder <AgentToken>; replace it with the real agent token.' }
     if ($Interval -lt 1 -or $Interval -gt 60)  { Err 'Interval must be between 1 and 60 seconds.' }
     Ok "Admin OK, server=$Server, interval=${Interval}s"
 
@@ -95,22 +101,50 @@ uuid_file: '$uuidYaml'
     Info "[4/6] Installing Windows service $ServiceName (auto start + auto restart on crash)"
     $old = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($old) {
-        Info "Stopping and removing old service $ServiceName"
-        sc.exe stop $ServiceName | Out-Null
-        Start-Sleep -Seconds 1
-        sc.exe delete $ServiceName | Out-Null
-        Start-Sleep -Seconds 1
+        Info "Stopping old service $ServiceName (current status: $($old.Status))"
+        $rc = Run-Quiet 'sc.exe' @('stop', $ServiceName)
+        if ($rc -ne 0) { Warn "sc.exe stop returned $rc (service may already be stopped)" }
+        Start-Sleep -Seconds 2
+        # Kill any lingering agent process so the exe file is not locked
+        Get-Process -Name 'yufu-agent' -ErrorAction SilentlyContinue | ForEach-Object {
+            Info "Stopping leftover process yufu-agent PID=$($_.Id)"
+            try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Info "Removing old service $ServiceName"
+        $rc = Run-Quiet 'sc.exe' @('delete', $ServiceName)
+        if ($rc -ne 0) { Warn "sc.exe delete returned $rc" }
+        # Wait until the service record is really gone (delete may be pending)
+        for ($i = 0; $i -lt 15; $i++) {
+            Start-Sleep -Seconds 1
+            if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
+        }
+        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+            Err 'Old service is still present (marked for deletion or locked). Reboot Windows and re-run this installer.'
+        }
     }
-    Move-Item -Path $tmpExe -Destination $ExePath -Force
+    try {
+        Move-Item -Path $tmpExe -Destination $ExePath -Force -ErrorAction Stop
+    } catch {
+        Warn "Move-Item failed ($($_.Exception.Message)); killing agent process and retrying"
+        Get-Process -Name 'yufu-agent' -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Start-Sleep -Seconds 1
+        Move-Item -Path $tmpExe -Destination $ExePath -Force
+    }
     # New-Service keeps embedded quotes in BinaryPathName intact; sc.exe via PS 5.1 does not.
     $binPath = '"' + $ExePath + '" -config "' + $ConfigPath + '"'
-    New-Service -Name $ServiceName -BinaryPathName $binPath -DisplayName 'YuFu Probe Agent' -StartupType Automatic | Out-Null
-    sc.exe failure $ServiceName reset= 30 actions= 'restart/5000/restart/5000/restart/5000' | Out-Null
-    sc.exe description $ServiceName "YuFu Probe Agent (WebSocket reverse tunnel + Web SSH)" | Out-Null
+    try {
+        New-Service -Name $ServiceName -BinaryPathName $binPath -DisplayName 'YuFu Probe Agent' -StartupType Automatic -ErrorAction Stop | Out-Null
+    } catch {
+        Err "New-Service failed: $($_.Exception.Message)"
+    }
+    Run-Quiet 'sc.exe' @('failure', $ServiceName, 'reset= 30', 'actions= restart/5000/restart/5000/restart/5000') | Out-Null
+    Run-Quiet 'sc.exe' @('description', $ServiceName, 'YuFu Probe Agent (WebSocket reverse tunnel + Web SSH)') | Out-Null
     Ok "Service installed (auto start + crash restart configured)"
 
     Info "[5/6] Starting service and waiting for first heartbeat"
-    Start-Service $ServiceName
+    try { Start-Service $ServiceName -ErrorAction Stop } catch { Err "Start-Service failed: $($_.Exception.Message)" }
     $uuid = ''
     for ($i = 0; $i -lt 15; $i++) {
         Start-Sleep -Seconds 1
@@ -130,5 +164,10 @@ uuid_file: '$uuidYaml'
     Ok "Open the Web Terminal in the panel to connect to this Windows PowerShell."
     Log "Install OK UUID=$uuid"
 } catch {
-    Log ("Failed: " + $_.Exception.Message)
+    $msg = $_.Exception.Message
+    if ($msg -notlike 'INSTALL_FAILED:*') {
+        Write-Host "[ERR]  $msg" -ForegroundColor Red
+        Write-Host "[HINT] Installer stopped; this window stays open so you can read the message." -ForegroundColor Yellow
+    }
+    Log ("Failed: " + $msg)
 }
