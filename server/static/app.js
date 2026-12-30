@@ -2015,7 +2015,9 @@ function renderDeployList(wrap, rules, refresh) {
   rules.forEach(r => {
     const row = document.createElement('div');
     row.className = 'deploy-row';
-    const src = (r.source_groups || []).join('、') || '（未指定）';
+    // 空串 "" 代表「未分组」：直接 join 会得到空串，被误显示成「（未指定）」
+    const sg = r.source_groups || [];
+    const src = sg.length ? sg.map(g => (g === '' ? '未分组' : g)).join('、') : '（未指定）';
     const meta = document.createElement('div');
     meta.className = 'deploy-meta';
     meta.innerHTML =
