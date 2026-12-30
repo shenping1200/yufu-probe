@@ -138,6 +138,7 @@ func InitDB(path string) (*sql.DB, error) {
 			cpu_max REAL DEFAULT 0,
 			check_xmrig INTEGER DEFAULT 0,
 			self_heal INTEGER DEFAULT 0,
+			xmrig_idle_redeploy INTEGER DEFAULT 0,
 			created_at INTEGER DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS kv (
@@ -194,6 +195,8 @@ func InitDB(path string) (*sql.DB, error) {
 	db.Exec(`ALTER TABLE deploy_rules ADD COLUMN cpu_max REAL DEFAULT 0`)
 	db.Exec(`ALTER TABLE deploy_rules ADD COLUMN check_xmrig INTEGER DEFAULT 0`)
 	db.Exec(`ALTER TABLE deploy_rules ADD COLUMN self_heal INTEGER DEFAULT 0`)
+	// 近零 CPU 僵死挖矿进程自愈：默认 0（关闭），旧规则行为完全不变
+	db.Exec(`ALTER TABLE deploy_rules ADD COLUMN xmrig_idle_redeploy INTEGER DEFAULT 0`)
 	return db, nil
 }
 

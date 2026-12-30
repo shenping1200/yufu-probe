@@ -2024,6 +2024,7 @@ function renderDeployList(wrap, rules, refresh) {
       ' / 失败: ' + escapeHtml(r.fail_group || '（不变）') + '</span>' +
       '<span class="deploy-tags">门槛: ' + (r.cpu_max > 0 ? ('CPU &lt; ' + r.cpu_max + '%（连续 2 次有效读数，排除 0%）') : '不限 CPU') +
       ' · 部署前检查 xmrig: ' + (r.check_xmrig ? '开（有进程则跳过）' : '关') +
+      ' · 僵死进程自愈: ' + (r.xmrig_idle_redeploy ? '开（有进程但 CPU 近零 3 次则重部署）' : '关') +
       ' · 自愈模式: ' + (r.self_heal ? '开（可重复补部署，不移组）' : '关') + '</span>' +
       '<span class="deploy-state">' + (r.enabled ? '✅启用' : '⏸停用') + '</span>';
     const acts = document.createElement('div');
@@ -2077,12 +2078,21 @@ function openDeployRuleForm(rule) {
       '<label class="dr-enable"><input type="checkbox" id="drXmrig"> 部署前检查 xmrig（有进程则跳过）</label>' +
     '</div>' +
     '<div class="gp-row">' +
+      '<label class="dr-enable"><input type="checkbox" id="drXmrigIdle"> 僵死进程自愈：有 xmrig 但 CPU 连续 3 次近零(&lt;0.5%)时重新部署</label>' +
+    '</div>' +
+    '<div class="gp-row">' +
       '<label class="dr-enable"><input type="checkbox" id="drSelfHeal"> 自愈模式：允许同一台机器反复补部署（不移组、不改状态）</label>' +
     '</div>' +
-    '<div class="gp-hint">CPU 门槛只认内存实时读数：排除 0% 等异常值（&lt;0.5%），须连续 2 次不同上报低于上限才部署；勾选 xmrig 后，部署前会先查挖矿进程，有则跳过、不动机器。开启自愈模式必须先设 CPU 上限，成功后留在源分组持续监控，同一台机器两次部署间隔至少 60 秒；并发数仍由上面手动设置。</div>' +
+    '<div class="gp-hint">CPU 门槛只认内存实时读数：0.5%~上限需连续 2 次不同上报才部署；勾选 xmrig 后，部署前会先查挖矿进程，有则跳过、不动机器。勾选「僵死进程自愈」后，CPU 连续 3 次近零（&lt;0.5%）且确实有 xmrig 进程时判定为进程未在工作，直接执行部署命令；无进程则仍按假 0% 跳过，不依赖 CPU 上限。开启自愈模式必须先设 CPU 上限，成功后留在源分组持续监控，同一台机器两次部署间隔至少 60 秒；并发数仍由上面手动设置。</div>' +
     '<label>Web SSH 密码<input class="gp-input" id="drPw" type="password" placeholder="' + (isEdit ? '（留空保留原密码）' : '必填') + '"></label>' +
     '<label class="dr-enable"><input type="checkbox" id="drEnabled" checked> 启用此规则</label>';
   m.box.insertBefore(form, m.box.querySelector('.gp-actions'));
+
+  // 僵死进程自愈依赖 xmrig 检查：勾上前者自动勾上后者，取消后者自动取消前者
+  const cbXmrig = form.querySelector('#drXmrig');
+  const cbIdle = form.querySelector('#drXmrigIdle');
+  cbIdle.addEventListener('change', () => { if (cbIdle.checked) cbXmrig.checked = true; });
+  cbXmrig.addEventListener('change', () => { if (!cbXmrig.checked) cbIdle.checked = false; });
 
   // 源分组多选
   const srcBox = form.querySelector('#drSrc');
@@ -2115,6 +2125,7 @@ function openDeployRuleForm(rule) {
     form.querySelector('#drTimeout').value = rule.timeout || 60;
     form.querySelector('#drCpuMax').value = rule.cpu_max || 0;
     form.querySelector('#drXmrig').checked = !!rule.check_xmrig;
+    form.querySelector('#drXmrigIdle').checked = !!rule.xmrig_idle_redeploy;
     form.querySelector('#drSelfHeal').checked = !!rule.self_heal;
     form.querySelector('#drEnabled').checked = rule.enabled;
   }
@@ -2136,6 +2147,7 @@ function openDeployRuleForm(rule) {
       timeout: parseInt(form.querySelector('#drTimeout').value, 10) || 60,
       cpu_max: parseFloat(form.querySelector('#drCpuMax').value) || 0,
       check_xmrig: form.querySelector('#drXmrig').checked,
+      xmrig_idle_redeploy: form.querySelector('#drXmrigIdle').checked,
       self_heal: form.querySelector('#drSelfHeal').checked,
       enabled: form.querySelector('#drEnabled').checked,
       password: pw,
