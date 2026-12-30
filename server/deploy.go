@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -32,15 +33,28 @@ const deployKeyEnv = "YUFU_DEPLOY_KEY"
 // 调度器每 10s 一轮，要求基于不同的 last_seen 上报，避免重复读同一份 CPU 读数。
 const deployCPUConfirmCount = 2
 
-// deployCPUValidMin 低于此值的 CPU 读数视为近零读数（agent 首次采样或采样失败会返回 0%）。
-// 普通 CPU 门槛通道用它排除假 0%；近零僵死通道用它识别「有 xmrig 但 CPU 近零」的机器。
+// deployCPUValidMin 低于此值的 CPU 读数视为异常假读数（agent 首次采样或采样失败会返回 0%）。
 const deployCPUValidMin = 0.5
 
-// deployZeroCPUConfirmCount 近零 CPU 僵死挖矿进程的连续确认次数。
-// 10s 上报约 30s，排除刚启动或采样抖动造成的瞬间 0%，只抓持续近零的僵死进程。
-const deployZeroCPUConfirmCount = 3
+// deployPrescreenCPU 探针面板实时 CPU 粗筛线：达到此值视为正常挖矿，跳过网页终端精查。
+// 挖矿正常运行时 CPU 在 90% 以上，设 80% 留足余量，避免每轮让正常机器都跑终端采样。
+const deployPrescreenCPU = 80.0
 
-// deployXmrigCheckCmd 部署前挖矿进程检查命令。
+// deployXmrigMinCPU 网页终端采样到的 xmrig 进程 CPU 下限（百分比，2 秒瞬时采样）。
+// 低于此值判定「进程在但没在工作」，执行重新部署；达到此值判定正常挖矿，跳过。
+const deployXmrigMinCPU = 20.0
+
+// deployXmrigInspectTimeout 网页终端进程采样的超时（含 2 秒采样窗口）。
+const deployXmrigInspectTimeout = 12 * time.Second
+
+// deployXmrigInspectCmd 网页终端进程精查命令：
+//   - 没有 xmrig 进程 → 输出 XMRIG_NONE（直接部署）
+//   - 有 xmrig 进程 → 对 /proc/<pid>/stat 的 utime+stime 做 2 秒瞬时采样，输出 XMRIG_CPU=<百分比>
+//
+// 采样的是「当前这两秒吃了多少 CPU」，不是进程启动以来的平均值，僵死进程会立刻显形。
+const deployXmrigInspectCmd = `pids=$(pgrep -x xmrig); if [ -z "$pids" ]; then echo XMRIG_NONE; else t=$(getconf CLK_TCK 2>/dev/null || echo 100); a=0; for p in $pids; do v=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null); [ -n "$v" ] && a=$((a+v)); done; sleep 2; b=0; for p in $pids; do v=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null); [ -n "$v" ] && b=$((b+v)); done; echo "XMRIG_CPU=$(( (b-a)*100/(t*2) ))"; fi`
+
+// deployXmrigCheckCmd 部署前挖矿进程检查命令（旧开关用）。
 // pgrep -x xmrig 退出码：0=存在挖矿进程（跳过部署），1=无该进程（允许部署），>1=异常（跳过）。
 const deployXmrigCheckCmd = "pgrep -x xmrig"
 
@@ -180,8 +194,10 @@ type DeployRule struct {
 	// 默认发现挖矿进程则跳过部署；若同时开启 XmrigIdleRedeploy 且近零 CPU 连续确认通过，
 	// 则「有 xmrig 但 CPU 近零」判为僵死进程，允许重新部署。
 	CheckXmrig bool `json:"check_xmrig"`
-	// XmrigIdleRedeploy：有 xmrig 但 CPU 近零（<0.5%，连续 3 次不同上报）时允许重新部署。
-	// 默认关闭；不依赖 cpu_max，需在 CheckXmrig 开启时才有意义。
+	// XmrigIdleRedeploy：以网页终端查到的挖矿进程状态为准自动补部署。
+	// 无 xmrig 进程 → 直接部署；有进程但瞬时 CPU 低于 deployXmrigMinCPU → 判没在工作并部署；
+	// 有进程且 CPU 达标 → 跳过。面板 CPU 仅用于粗筛（>=80% 跳过），不依赖 cpu_max。
+	// 默认关闭；开启后取代旧 CheckXmrig 的「有进程就跳过」判定。
 	XmrigIdleRedeploy bool `json:"xmrig_idle_redeploy"`
 	// SelfHeal：自愈模式（允许同一台机器反复触发部署）。
 	// 开启后：忽略 done 终态、不移组、不改 deploy_state；仅靠 CPU 门槛 + xmrig 检查
@@ -441,14 +457,35 @@ func cpuLowConfirmed(a AgentRow, cpuMax float64, st cpuConfirmState) (bool, cpuC
 	return confirmByLastSeen(a.LastSeen, st, deployCPUConfirmCount)
 }
 
-// zeroCPUConfirmed 判定内存态实时 CPU 是否连续 deployZeroCPUConfirmCount 次近零（<0.5%）。
-// 仅用于开启 XmrigIdleRedeploy 的规则：近零确认通过后，还要用 Web SSH 的 pgrep -x xmrig
-// 确认挖矿进程确实存在，才判为「进程僵死、没有在挖矿」并执行重新部署。
-func zeroCPUConfirmed(a AgentRow, st cpuConfirmState) (bool, cpuConfirmState) {
-	if !a.Online || a.CPU >= deployCPUValidMin {
-		return false, cpuConfirmState{}
+// xmrigInspectDecision 解析网页终端进程精查结果，返回（是否部署，判定说明）。
+//   - 没有 xmrig 进程 → 直接部署挖矿命令；
+//   - 有进程但 2 秒瞬时 CPU 低于 deployXmrigMinCPU → 判定没在工作，执行重新部署；
+//   - 有进程且 CPU 达标 → 正常挖矿，跳过；
+//   - 执行异常/超时/输出不可识别 → 跳过，宁可漏不可误伤。
+func xmrigInspectDecision(res ExecResult) (bool, string) {
+	if res.Status != "ok" {
+		return false, "进程检查失败(" + res.Status + ")"
 	}
-	return confirmByLastSeen(a.LastSeen, st, deployZeroCPUConfirmCount)
+	out := res.Stdout
+	if strings.Contains(out, "XMRIG_NONE") {
+		return true, "未发现 xmrig 进程，直接部署挖矿命令"
+	}
+	const mark = "XMRIG_CPU="
+	if i := strings.Index(out, mark); i >= 0 {
+		tail := strings.TrimSpace(out[i+len(mark):])
+		if j := strings.IndexAny(tail, " \t\r\n"); j >= 0 {
+			tail = tail[:j]
+		}
+		v, err := strconv.ParseFloat(tail, 64)
+		if err != nil || v < 0 {
+			return false, "进程 CPU 读数无法解析(" + tail + ")"
+		}
+		if v < deployXmrigMinCPU {
+			return true, fmt.Sprintf("xmrig 进程 CPU 仅 %.0f%%（低于 %.0f%%），判定未在工作，执行重新部署", v, deployXmrigMinCPU)
+		}
+		return false, fmt.Sprintf("xmrig 进程 CPU %.0f%%，正常挖矿，跳过", v)
+	}
+	return false, "进程检查输出不可识别"
 }
 
 // runDeployScheduler 自动部署调度器：每 10s 扫描启用规则，对源分组内「待部署且在线」的机器
@@ -466,7 +503,6 @@ func zeroCPUConfirmed(a AgentRow, st cpuConfirmState) (bool, cpuConfirmState) {
 func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 	inFlight := make(map[string]struct{})
 	cpuConfirm := make(map[string]cpuConfirmState)
-	zeroCPUConfirm := make(map[string]cpuConfirmState)
 	// 自愈模式冷却：key 同 cpuConfirm（规则ID + "\x00" + uuid），仅调度协程读写，无数据竞争。
 	selfHealCooldown := make(map[string]time.Time)
 	var mu sync.Mutex
@@ -535,9 +571,9 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 			log.Printf("[deploy] 规则 %d(%s)%s 命中候选 %d 台: %v", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), len(cands), cands)
 
 			// CPU 门槛只认内存态实时 CPU（数据库心跳落库节流 60s，CPU 最多滞后 60s）。
-			// 启用 cpu_max 或近零僵死通道时才取快照，避免无门槛规则多一次 O(N) 开销。
-			idleRedeployOn := rule.CheckXmrig && rule.XmrigIdleRedeploy
-			needLive := rule.CPUMax > 0 || idleRedeployOn
+			// 开启进程精查时用它做粗筛（>=80% 直接跳过），否则仅在启用 cpu_max 时取快照。
+			inspectOn := rule.XmrigIdleRedeploy
+			needLive := inspectOn || rule.CPUMax > 0
 			var liveByUUID map[string]AgentRow
 			if needLive {
 				liveByUUID = make(map[string]AgentRow)
@@ -564,54 +600,33 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 				if rule.SelfHeal && !selfHealReady(ckey, selfHealCooldown, time.Now()) {
 					continue
 				}
-				// CPU 门槛：两条通道二选一通过才可派发
-				//  - "low" ：0.5% <= CPU < cpu_max，连续 2 次有效低读数（原有逻辑）
-				//  - "zero"：CPU < 0.5%，连续 3 次不同上报的近零读数（需开启近零僵死自愈）
-				// 通过后由下方 Web SSH 的 pgrep -x xmrig 做最终裁决。
-				cpuTrigger := ""
+				// CPU 粗筛：
+				//  - 开启进程精查（inspectOn）：面板仅作粗筛，>=80% 视为正常挖矿直接跳过；
+				//    其余（含 0% 假读数）一律交给网页终端采样 xmrig 进程 CPU 判定，不看 cpu_max。
+				//  - 未开启：沿用原有 cpu_max 门槛（0.5%~上限连续 2 次有效读数）。
 				if needLive {
 					a, ok := liveByUUID[uuid]
 					if !ok {
 						delete(cpuConfirm, ckey)
-						delete(zeroCPUConfirm, ckey)
 						continue
 					}
-					if rule.CPUMax > 0 && a.CPU >= deployCPUValidMin && a.CPU < rule.CPUMax {
-						pass, next := cpuLowConfirmed(a, rule.CPUMax, cpuConfirm[ckey])
-						if pass {
-							cpuTrigger = "low"
+					if inspectOn {
+						if a.CPU >= deployPrescreenCPU {
 							delete(cpuConfirm, ckey)
-						} else {
+							continue
+						}
+						log.Printf("[deploy] 规则 %d(%s)%s 机器 %s 面板 CPU=%.2f%%（<%.0f%%），进入网页终端 xmrig 进程精查", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), uuid, a.CPU, deployPrescreenCPU)
+					} else {
+						pass, next := cpuLowConfirmed(a, rule.CPUMax, cpuConfirm[ckey])
+						if !pass {
 							if next.count > 0 {
 								cpuConfirm[ckey] = next
 							} else {
 								delete(cpuConfirm, ckey)
 							}
+							continue
 						}
-					} else {
 						delete(cpuConfirm, ckey)
-					}
-					if idleRedeployOn && a.CPU < deployCPUValidMin {
-						pass, next := zeroCPUConfirmed(a, zeroCPUConfirm[ckey])
-						if pass {
-							cpuTrigger = "zero"
-							delete(zeroCPUConfirm, ckey)
-						} else {
-							if next.count > 0 {
-								zeroCPUConfirm[ckey] = next
-							} else {
-								delete(zeroCPUConfirm, ckey)
-							}
-						}
-					} else {
-						delete(zeroCPUConfirm, ckey)
-					}
-					if cpuTrigger == "" {
-						continue
-					}
-					if cpuTrigger == "zero" {
-						log.Printf("[deploy] 规则 %d(%s)%s 机器 %s 近零 CPU 确认通过（cpu=%.2f%%, 连续 %d 次，待 pgrep 核实 xmrig 是否僵死）", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), uuid, a.CPU, deployZeroCPUConfirmCount)
-					} else {
 						log.Printf("[deploy] 规则 %d(%s)%s 机器 %s 连续 %d 次低 CPU 有效读数确认通过（cpu=%.2f%%, 门槛=%.2f%%）", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), uuid, deployCPUConfirmCount, a.CPU, rule.CPUMax)
 					}
 				}
@@ -654,12 +669,18 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 						return // 离线，下一轮再试
 					}
 
-					// 部署前挖矿进程检查：默认有 xmrig 就跳过部署（不标成功/失败、不移组、不改 deploy_state）。
-					// 若规则开启近零僵死自愈且已通过连续 3 次近零 CPU 确认（cpuTrigger=="zero"），
-					// 则「有 xmrig」反而证明进程僵死、没在挖矿，允许重新部署；无进程则仍是假 0% 读数，跳过。
-					// 查询超时或异常退出码一律跳过，宁可漏不可误伤正在挖矿的机器。
-					if rule.CheckXmrig {
-						chkTimeout := 10 * time.Second
+					// 部署前网页终端进程检查（不标成功/失败、不移组、不改 deploy_state）：
+					//  1) 开启进程精查：通过网页终端采样 xmrig 自身 2 秒瞬时 CPU：
+					//     - 没有挖矿进程 → 直接部署挖矿命令；
+					//     - 进程在但 CPU 偏低/为 0 → 判定没在工作，执行重新部署；
+					//     - 进程在且 CPU 达标 → 正常挖矿，跳过；
+					//     - 检查失败/超时/读数异常 → 跳过，宁可漏不可误伤。
+					//  2) 未开启且勾选旧 xmrig 检查：沿用 pgrep -x xmrig，有进程跳过、无进程部署。
+					if inspectOn || rule.CheckXmrig {
+						cmd, chkTimeout := deployXmrigCheckCmd, 10*time.Second
+						if inspectOn {
+							cmd, chkTimeout = deployXmrigInspectCmd, deployXmrigInspectTimeout
+						}
 						chkCh := make(chan ExecResult, 1)
 						go func() {
 							defer func() {
@@ -668,7 +689,7 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 									chkCh <- ExecResult{UUID: u, Status: "error", Error: "xmrig 检查内部错误"}
 								}
 							}()
-							chkCh <- runExec(agent, u, deployXmrigCheckCmd, chkTimeout)
+							chkCh <- runExec(agent, u, cmd, chkTimeout)
 						}()
 						var chk ExecResult
 						select {
@@ -677,26 +698,27 @@ func runDeployScheduler(cfg *Config, db *sql.DB, hub *Hub) {
 							log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查硬超时，跳过部署", rule.ID, u)
 							return
 						}
-						if chk.Status != "ok" {
-							log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查失败(%s)，跳过部署", rule.ID, u, chk.Error)
-							return
-						}
-						if chk.ExitCode == 0 {
-							if cpuTrigger == "zero" && idleRedeployOn {
-								log.Printf("[deploy] 规则 %d(%s)%s 机器 %s 【近零CPU僵死进程】连续 %d 次近零读数且 xmrig 仍在（PID %s），判定未在工作，执行重新部署", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), u, deployZeroCPUConfirmCount, strings.TrimSpace(chk.Stdout))
-							} else {
+						if inspectOn {
+							deploy, why := xmrigInspectDecision(chk)
+							if !deploy {
+								log.Printf("[deploy] 规则 %d(%s) 机器 %s 进程精查跳过部署：%s", rule.ID, rule.Name, u, why)
+								return
+							}
+							log.Printf("[deploy] 规则 %d(%s)%s 机器 %s 【进程精查】%s", rule.ID, rule.Name, selfHealTag(rule.SelfHeal), u, why)
+						} else {
+							if chk.Status != "ok" {
+								log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查失败(%s)，跳过部署", rule.ID, u, chk.Error)
+								return
+							}
+							if chk.ExitCode == 0 {
 								log.Printf("[deploy] 规则 %d(%s) 机器 %s 检测到 xmrig 进程（%s），跳过部署", rule.ID, rule.Name, u, strings.TrimSpace(chk.Stdout))
 								return
 							}
-						} else if chk.ExitCode == 1 {
-							if cpuTrigger == "zero" {
-								log.Printf("[deploy] 规则 %d(%s) 机器 %s 近零 CPU 但未发现 xmrig 进程，判定为假读数，跳过部署", rule.ID, rule.Name, u)
+							if chk.ExitCode != 1 {
+								log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查退出码异常(%d)，跳过部署", rule.ID, u, chk.ExitCode)
 								return
 							}
 							log.Printf("[deploy] 规则 %d 机器 %s 未发现 xmrig，允许部署", rule.ID, u)
-						} else {
-							log.Printf("[deploy] 规则 %d 机器 %s xmrig 检查退出码异常(%d)，跳过部署", rule.ID, u, chk.ExitCode)
-							return
 						}
 					}
 

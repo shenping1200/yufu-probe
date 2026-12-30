@@ -10,58 +10,35 @@ import (
 	"github.com/gorilla/mux"
 )
 
-func TestZeroCPUConfirmed(t *testing.T) {
-	mk := func(cpu float64, seen int64, online bool) AgentRow {
-		return AgentRow{UUID: "u1", Online: online, CPU: cpu, LastSeen: seen}
+func TestXmrigInspectDecision(t *testing.T) {
+	cases := []struct {
+		name   string
+		res    ExecResult
+		deploy bool
+	}{
+		{"无进程直接部署", ExecResult{Status: "ok", ExitCode: 0, Stdout: "XMRIG_NONE\r\n"}, true},
+		{"进程在但 CPU 0 部署", ExecResult{Status: "ok", ExitCode: 0, Stdout: "XMRIG_CPU=0\r\n"}, true},
+		{"进程在 CPU 5 部署", ExecResult{Status: "ok", ExitCode: 0, Stdout: "XMRIG_CPU=5\r\n"}, true},
+		{"进程在 CPU 19 部署", ExecResult{Status: "ok", ExitCode: 0, Stdout: "XMRIG_CPU=19\r\n"}, true},
+		{"进程在 CPU 20 跳过", ExecResult{Status: "ok", ExitCode: 0, Stdout: "XMRIG_CPU=20\r\n"}, false},
+		{"进程在 CPU 380 跳过", ExecResult{Status: "ok", ExitCode: 0, Stdout: "XMRIG_CPU=380\r\n"}, false},
+		{"检查超时跳过", ExecResult{Status: "timeout"}, false},
+		{"检查失败跳过", ExecResult{Status: "error", Error: "开 shell 失败"}, false},
+		{"输出不可识别跳过", ExecResult{Status: "ok", Stdout: "bash: pgrep: command not found"}, false},
+		{"读数无法解析跳过", ExecResult{Status: "ok", Stdout: "XMRIG_CPU=abc"}, false},
 	}
-	var st cpuConfirmState
-	var ok bool
-
-	// 连续 3 次不同上报的近零读数才通过（前 2 次不通过，第 3 次通过并清零）
-	for i, seen := range []int64{100, 110} {
-		ok, st = zeroCPUConfirmed(mk(0, seen, true), st)
-		if ok || st.count != i+1 {
-			t.Fatalf("第 %d 次近零读数应仅记录不通过，实际 ok=%v st=%+v", i+1, ok, st)
+	for _, tc := range cases {
+		got, why := xmrigInspectDecision(tc.res)
+		if got != tc.deploy {
+			t.Fatalf("%s: 期望 deploy=%v，实际 deploy=%v（%s）", tc.name, tc.deploy, got, why)
 		}
-	}
-	ok, st = zeroCPUConfirmed(mk(0.3, 120, true), st)
-	if !ok || st.count != 0 {
-		t.Fatalf("连续 3 次近零应通过并清零状态，实际 ok=%v st=%+v", ok, st)
-	}
-
-	// 同一 last_seen 不重复计数
-	st = cpuConfirmState{}
-	_, st = zeroCPUConfirmed(mk(0, 100, true), st)
-	ok, st = zeroCPUConfirmed(mk(0, 100, true), st)
-	if ok || st.count != 1 {
-		t.Fatalf("同一上报不应重复计数，实际 ok=%v st=%+v", ok, st)
-	}
-
-	// CPU 回升 / 离线 → 清零确认进度
-	ok, st = zeroCPUConfirmed(mk(0.5, 110, true), st)
-	if ok || st.count != 0 {
-		t.Fatalf("CPU 回升应清零确认进度，实际 ok=%v st=%+v", ok, st)
-	}
-	_, st = zeroCPUConfirmed(mk(0, 200, true), st)
-	ok, st = zeroCPUConfirmed(mk(0, 210, false), st)
-	if ok || st.count != 0 {
-		t.Fatalf("离线应清零确认进度，实际 ok=%v st=%+v", ok, st)
-	}
-
-	// 近零区间覆盖 0~0.49%
-	st = cpuConfirmState{}
-	_, st = zeroCPUConfirmed(mk(0.49, 300, true), st)
-	_, st = zeroCPUConfirmed(mk(0.1, 310, true), st)
-	ok, _ = zeroCPUConfirmed(mk(0, 320, true), st)
-	if !ok {
-		t.Fatal("0~0.49% 应全部算近零读数")
 	}
 }
 
 func TestXmrigIdleRedeployDBRoundTrip(t *testing.T) {
 	db := testDB(t)
 	r := &DeployRule{
-		Name:              "僵死自愈",
+		Name:              "进程精查补部署",
 		SourceGroups:      []string{"临时"},
 		Command:           "bash setup.sh",
 		Enabled:           true,
@@ -70,7 +47,7 @@ func TestXmrigIdleRedeployDBRoundTrip(t *testing.T) {
 		CheckXmrig:        true,
 		XmrigIdleRedeploy: true,
 		SelfHeal:          true,
-		// cpu_max 故意留 0：近零僵死通道不绑定 cpu_max
+		// cpu_max 故意留 0：进程精查不绑定 cpu_max
 	}
 	if err := CreateDeployRule(db, r, "pw"); err != nil {
 		t.Fatalf("CreateDeployRule: %v", err)
@@ -116,7 +93,7 @@ func TestXmrigIdleRedeployAPI(t *testing.T) {
 	router.HandleFunc("/api/deploy-rules/{id}", deployRulesUpdateHandler(db)).Methods("PATCH")
 
 	body := map[string]any{
-		"name":                "僵死自愈",
+		"name":                "进程精查补部署",
 		"source_groups":       []string{"临时"},
 		"command":             "bash setup.sh",
 		"enabled":             true,
@@ -132,7 +109,7 @@ func TestXmrigIdleRedeployAPI(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest("POST", "/api/deploy-rules", bytes.NewReader(b)))
 	if w.Code != http.StatusOK {
-		t.Fatalf("创建规则应成功（cpu_max=0 + 僵死自愈），实际 %d: %s", w.Code, w.Body.String())
+		t.Fatalf("创建规则应成功（cpu_max=0 + 进程精查），实际 %d: %s", w.Code, w.Body.String())
 	}
 	rules, _ := ListDeployRules(db)
 	if len(rules) != 1 || !rules[0].XmrigIdleRedeploy {
