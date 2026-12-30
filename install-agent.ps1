@@ -1,14 +1,13 @@
-# 渔夫探针 Windows 客户端一键安装（PowerShell，需管理员权限）
-# 用法：
-#   powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 -Server ws://198.185.149.87:19527 -Token <AgentToken> -Interval 10
-# 或先设环境变量后用一行命令：
-#   $env:YUFU_SERVER="ws://198.185.149.87:19527"; $env:YUFU_TOKEN="<AgentToken>"; iwr -useb https://raw.githubusercontent.com/shenping1200/yufu-probe/main/install-agent.ps1 | iex
+# 渔夫探针 Windows 客户端一键安装（PowerShell，需管理员权限，全程走 CF 隧道）
+# 用法（一行命令，只需填 AgentToken）：
+#   $env:YUFU_TOKEN="<AgentToken>"; iwr -useb https://miner-relay.shenping120.de5.net/dl/install-agent.ps1 | iex
+# 也可显式指定参数：
+#   powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 -Server wss://probe.shenping120.de5.net -Token <AgentToken> -Interval 10
 param(
-    [string]$Server = $env:YUFU_SERVER,
-    [string]$Token  = $env:YUFU_TOKEN,
-    [int]$Interval  = 5,
-    [string]$Repo   = 'shenping1200/yufu-probe',
-    [string]$Branch = 'main'
+    [string]$Server   = $env:YUFU_SERVER,
+    [string]$Token    = $env:YUFU_TOKEN,
+    [int]$Interval    = 5,
+    [string]$Base     = 'https://miner-relay.shenping120.de5.net/dl'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,7 +19,7 @@ function Err($m)  { Write-Host "[ERR]  $m" -ForegroundColor Red; exit 1 }
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) { Err '请以管理员身份运行 PowerShell' }
-if ([string]::IsNullOrWhiteSpace($Server)) { Err '缺少 -Server（或环境变量 YUFU_SERVER），例如 ws://198.185.149.87:19527' }
+if ([string]::IsNullOrWhiteSpace($Server)) { $Server = 'wss://probe.shenping120.de5.net' }
 if ([string]::IsNullOrWhiteSpace($Token))  { Err '缺少 -Token（或环境变量 YUFU_TOKEN）' }
 if ($Interval -lt 1 -or $Interval -gt 60)  { Err '上报间隔须在 1~60 秒之间' }
 
@@ -29,14 +28,13 @@ $InstallDir  = Join-Path $env:ProgramData 'YuFuProbe'
 $ExePath     = Join-Path $InstallDir 'yufu-agent.exe'
 $ConfigPath  = Join-Path $InstallDir 'agent.yaml'
 $UuidFile    = Join-Path $InstallDir 'uuid'
-$Base        = "https://raw.githubusercontent.com/$Repo/$Branch"
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-Info "下载客户端 $Base/dist/yufu-agent-windows-amd64.exe"
+Info "经 CF 隧道下载客户端 $Base/yufu-agent-windows-amd64.exe"
 $tmpExe = Join-Path $InstallDir 'yufu-agent.new.exe'
 try {
-    Invoke-WebRequest -Uri "$Base/dist/yufu-agent-windows-amd64.exe" -OutFile $tmpExe -UseBasicParsing
+    Invoke-WebRequest -Uri "$Base/yufu-agent-windows-amd64.exe" -OutFile $tmpExe -UseBasicParsing -TimeoutSec 180
 } catch {
     Err "下载失败: $($_.Exception.Message)"
 }
@@ -60,7 +58,7 @@ interval: $Interval
 uuid_file: "$UuidFile"
 "@
 [IO.File]::WriteAllText($ConfigPath, $cfg, [Text.UTF8Encoding]::new($false))
-Ok "配置已写入 $ConfigPath（上报间隔 ${Interval}s）"
+Ok "配置已写入 $ConfigPath（服务器 $Server，上报间隔 ${Interval}s）"
 
 $binPath = '"' + $ExePath + '" -config "' + $ConfigPath + '"'
 Info "创建 Windows 服务 $ServiceName（开机自启 + 崩溃自动重启）"
