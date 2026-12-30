@@ -153,21 +153,26 @@ func TestWinDeployPlatformDBRoundTripAndAPI(t *testing.T) {
 }
 
 func TestWinInstallUninstallCommandHandlers(t *testing.T) {
-	cfg := &Config{AgentToken: "TOKEN123"}
+	cfg := &Config{AgentToken: "TOKEN123", Port: 19527}
 	router := mux.NewRouter()
 	router.HandleFunc("/api/install-command-win", installCommandWinHandler(cfg)).Methods("GET")
 	router.HandleFunc("/api/uninstall-command-win", uninstallCommandWinHandler(cfg)).Methods("GET")
 
+	// 场景 1：经 CF 隧道（HTTPS）访问面板 → wss + 当前域名 /dl 自托管
 	req := httptest.NewRequest("GET", "http://probe.shenping120.de5.net/api/install-command-win", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	var di map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &di); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(di["command"], "YUFU_TOKEN=\"TOKEN123\"") ||
-		!strings.Contains(di["command"], "miner-relay.shenping120.de5.net/dl/install-agent.txt") {
-		t.Fatalf("Win 安装命令异常: %s", di["command"])
+	if !strings.Contains(di["command"], `YUFU_TOKEN="TOKEN123"`) ||
+		!strings.Contains(di["command"], `YUFU_SERVER="wss://probe.shenping120.de5.net"`) ||
+		!strings.Contains(di["command"], `YUFU_DL_BASE="https://probe.shenping120.de5.net/dl"`) ||
+		!strings.Contains(di["command"], "https://probe.shenping120.de5.net/dl/install-agent.txt") ||
+		strings.Contains(di["command"], "miner-relay.shenping120.de5.net") {
+		t.Fatalf("Win 安装命令（CF 隧道）异常: %s", di["command"])
 	}
 
 	req2 := httptest.NewRequest("GET", "http://probe.shenping120.de5.net/api/uninstall-command-win", nil)
@@ -179,7 +184,34 @@ func TestWinInstallUninstallCommandHandlers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(du["command"], `YUFU_API_BASE="https://probe.shenping120.de5.net"`) ||
-		!strings.Contains(du["command"], "miner-relay.shenping120.de5.net/dl/uninstall-agent.txt") {
-		t.Fatalf("Win 卸载命令异常: %s", du["command"])
+		!strings.Contains(du["command"], "https://probe.shenping120.de5.net/dl/uninstall-agent.txt") ||
+		strings.Contains(du["command"], "miner-relay.shenping120.de5.net") {
+		t.Fatalf("Win 卸载命令（CF 隧道）异常: %s", du["command"])
+	}
+
+	// 场景 2：普通 VPS 直连（HTTP，无 CF 隧道）→ ws://ip:port + 同地址 /dl
+	req3 := httptest.NewRequest("GET", "http://1.2.3.4:19527/api/install-command-win", nil)
+	rec3 := httptest.NewRecorder()
+	router.ServeHTTP(rec3, req3)
+	var di3 map[string]string
+	if err := json.Unmarshal(rec3.Body.Bytes(), &di3); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(di3["command"], `YUFU_SERVER="ws://1.2.3.4:19527"`) ||
+		!strings.Contains(di3["command"], `YUFU_DL_BASE="http://1.2.3.4:19527/dl"`) ||
+		!strings.Contains(di3["command"], "http://1.2.3.4:19527/dl/install-agent.txt") {
+		t.Fatalf("Win 安装命令（直连）异常: %s", di3["command"])
+	}
+
+	req4 := httptest.NewRequest("GET", "http://1.2.3.4:19527/api/uninstall-command-win", nil)
+	rec4 := httptest.NewRecorder()
+	router.ServeHTTP(rec4, req4)
+	var du4 map[string]string
+	if err := json.Unmarshal(rec4.Body.Bytes(), &du4); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(du4["command"], `YUFU_API_BASE="http://1.2.3.4:19527"`) ||
+		!strings.Contains(du4["command"], "http://1.2.3.4:19527/dl/uninstall-agent.txt") {
+		t.Fatalf("Win 卸载命令（直连）异常: %s", du4["command"])
 	}
 }

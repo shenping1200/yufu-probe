@@ -14,6 +14,8 @@ const state = {
   maskIP: localStorage.getItem('yufu_mask_ip') === '1',
   // 当前选中的分组筛选（'' = 全部，'⚠ 离线' = 离线，否则为自定义组名）
   currentGroup: '',
+  // 平台筛选：'all' / 'linux' / 'win'，仅本浏览器持久化
+  osFilter: ['all', 'linux', 'win'].includes(localStorage.getItem('yufu_os_filter')) ? localStorage.getItem('yufu_os_filter') : 'all',
   // 分页：每页显示数量（数字 或 'all'）与当前页（1 基）；选择持久化到 localStorage
   pageSize: (localStorage.getItem('yufu_page_size') === 'all' ? 'all' : (parseInt(localStorage.getItem('yufu_page_size'), 10) || 'all')),
   page: 1,
@@ -461,8 +463,28 @@ function stripFlagEmoji(country) {
   const m = country.match(/^[\u{1F1E6}-\u{1F1FF}]{2}\uFE0F?/u);
   return m ? m[0] : '';
 }
-// 发行版 → 自托管 SVG 图标（Linux 专用，零外链）。platform 来自 gopsutil（如 "Ubuntu"/"CentOS Linux"/"Oracle Linux Server"）
+// 平台判定：优先用后端派生的 os_kind，老快照/压测机按 os+platform 兜底。
+function osKind(a) {
+  if (a && (a.os_kind === 'win' || a.os_kind === 'linux')) return a.os_kind;
+  const s = (((a && a.platform) || '') + ' ' + ((a && a.os) || '')).toLowerCase();
+  return /windows|win32|win64/.test(s) ? 'win' : 'linux';
+}
+function osShortName(a) {
+  if (osKind(a) === 'win') {
+    const s = ((a && a.platform) || (a && a.os) || 'Windows');
+    const m = s.match(/Windows\s*([\w\s]{0,24})/i);
+    return m ? ('Windows ' + m[1].trim()).trim() : 'Windows';
+  }
+  const s = (a && a.platform) || (a && a.os) || 'Linux';
+  return s.replace(/\s*\d+(\.\d+)*\s*$/, '').trim() || 'Linux';
+}
+function osBadge(a) {
+  const win = osKind(a) === 'win';
+  return `<span class="os-badge ${win ? 'win' : 'linux'}" title="${escapeHtml(osShortName(a))}">${win ? 'WIN' : 'LINUX'}</span>`;
+}
+// 发行版 → 自托管 SVG 图标（零外链）。platform 来自 gopsutil（如 "Ubuntu"/"CentOS Linux"/"Oracle Linux Server"）
 const DISTRO_MAP = [
+  [/windows|win32|win64/i, 'windows'],
   [/ubuntu/i, 'ubuntu'],
   [/debian/i, 'debian'],
   [/cent\s?os/i, 'centos'],
@@ -481,6 +503,7 @@ const DISTRO_MAP = [
 // 发行版官方 logo 的内联 SVG path（自托管，零外链）。用 fill="currentColor" 跟随主题文字色，
 // 因此深色/浅色主题都能清晰显示（<img> 嵌入无法继承 currentColor，故内联）。
 const DISTRO_SVG = {
+  "windows": "<path d=\"M0 3.449L9.75 2.1v9.451H0m10.949-10.45L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.951-1.801\"/>",
   "alpine": "<path d=\"M5.998 1.607L0 12l5.998 10.393h12.004L24 12 18.002 1.607H5.998zM9.965 7.12L12.66 9.9l1.598 1.595.002-.002 2.41 2.363c-.2.14-.386.252-.563.344a3.756 3.756 0 01-.496.217 2.702 2.702 0 01-.425.111c-.131.023-.25.034-.358.034-.13 0-.242-.014-.338-.034a1.317 1.317 0 01-.24-.072.95.95 0 01-.2-.113l-1.062-1.092-3.039-3.041-1.1 1.053-3.07 3.072a.974.974 0 01-.2.111 1.274 1.274 0 01-.237.073c-.096.02-.209.033-.338.033-.108 0-.227-.009-.358-.031a2.7 2.7 0 01-.425-.114 3.748 3.748 0 01-.496-.217 5.228 5.228 0 01-.563-.343l6.803-6.727zm4.72.785l4.579 4.598 1.382 1.353a5.24 5.24 0 01-.564.344 3.73 3.73 0 01-.494.217 2.697 2.697 0 01-.426.111c-.13.023-.251.034-.36.034-.129 0-.241-.014-.337-.034a1.285 1.285 0 01-.385-.146c-.033-.02-.05-.036-.053-.04l-1.232-1.218-2.111-2.111-.334.334L12.79 9.8l1.896-1.897zm-5.966 4.12v2.529a2.128 2.128 0 01-.356-.035 2.765 2.765 0 01-.422-.116 3.708 3.708 0 01-.488-.214 5.217 5.217 0 01-.555-.34l1.82-1.825Z\"/>",
   "archlinux": "<path d=\"M11.39.605C10.376 3.092 9.764 4.72 8.635 7.132c.693.734 1.543 1.589 2.923 2.554-1.484-.61-2.496-1.224-3.252-1.86C6.86 10.842 4.596 15.138 0 23.395c3.612-2.085 6.412-3.37 9.021-3.862a6.61 6.61 0 01-.171-1.547l.003-.115c.058-2.315 1.261-4.095 2.687-3.973 1.426.12 2.534 2.096 2.478 4.409a6.52 6.52 0 01-.146 1.243c2.58.505 5.352 1.787 8.914 3.844-.702-1.293-1.33-2.459-1.929-3.57-.943-.73-1.926-1.682-3.933-2.713 1.38.359 2.367.772 3.137 1.234-6.09-11.334-6.582-12.84-8.67-17.74zM22.898 21.36v-.623h-.234v-.084h.562v.084h-.234v.623h.331v-.707h.142l.167.5.034.107a2.26 2.26 0 01.038-.114l.17-.493H24v.707h-.091v-.593l-.206.593h-.084l-.205-.602v.602h-.091\"/>",
   "centos": "<path d=\"M12.076.066L8.883 3.28H3.348v5.434L0 12.01l3.349 3.298v5.39h5.374l3.285 3.236 3.285-3.236h5.43v-5.374L24 12.026l-3.232-3.252V3.321H15.31zm0 .749l2.49 2.506h-1.69v6.441l-.8.805-.81-.815V3.28H9.627zm-8.2 2.991h4.483L6.485 5.692l4.253 4.279v.654H9.94L5.674 6.423l-1.798 1.77zm5.227 0h1.635v5.415l-3.509-3.53zm4.302.043h1.687l1.83 1.842-3.517 3.539zm2.431 0h4.404v4.394l-1.83-1.842-4.241 4.267h-.764v-.69l4.261-4.287zm2.574 3.3l1.83 1.843v1.676h-5.327zm-12.735.013l3.515 3.462H3.876v-1.69zM3.348 9.454v1.697h6.377l.871.858-.782.77H3.35v1.786L.753 12.01zm17.42.068l2.488 2.503-2.533 2.55v-1.796h-6.41l-.75-.754.825-.83h6.38zm-9.502.978l.81.815.186-.188.614-.618v.686h.768l-.825.83.75.754h-.719v.808l-.842-.83-.741.73v-.707h-.7l.781-.77-.188-.186-.682-.672h.788zm-7.39 2.807h5.402l-3.603 3.55-1.798-1.772zm6.154 0h.708v.7l-4.404 4.338 1.852 1.824h-4.31v-4.342l1.798 1.77zm3.348 0h.715l4.317 4.343.186-.187 1.599-1.61v4.316h-4.366l1.853-1.825-.188-.185-4.116-4.054zm1.46 0h5.357v1.798l-1.785 1.796zm-2.83.191l.842.829v6.37h1.691l-2.532 2.495-2.533-2.495h1.79V14.23zm-1.27 1.251v5.42H8.939l-1.852-1.823zm2.64.097l3.552 3.499-1.853 1.825h-1.7z\"/>",
@@ -500,6 +523,7 @@ const DISTRO_SVG = {
 
 // 发行版官方品牌色（Simple Icons 收录的标准 HEX）。配上 logo 一眼能认出是哪个发行版。
 const DISTRO_COLOR = {
+  windows: '#0078D4',     // Windows 蓝
   ubuntu: '#E95420',      // Ubuntu 橙
   debian: '#A81D33',      // Debian 红
   centos: '#262577',      // CentOS 紫
@@ -634,10 +658,14 @@ const OFFLINE_GROUP = '⚠ 离线';
 // state.currentGroup: '' = 全部；OFFLINE_GROUP = 离线；其余为自定义组名
 function filteredAgents() {
   const g = state.currentGroup;
-  if (!g) return state.agents;
-  if (g === OFFLINE_GROUP) return state.agents.filter(a => !a.online);
-  if (g === '未分组') return state.agents.filter(a => a.online && !a.group);
-  return state.agents.filter(a => a.online && a.group === g);
+  let list;
+  if (!g) list = state.agents;
+  else if (g === OFFLINE_GROUP) list = state.agents.filter(a => !a.online);
+  else if (g === '未分组') list = state.agents.filter(a => a.online && !a.group);
+  else list = state.agents.filter(a => a.online && a.group === g);
+  const os = state.osFilter || 'all';
+  if (os !== 'all') list = list.filter(a => osKind(a) === os);
+  return list;
 }
 
 // 当前页要渲染的机器列表：在 filteredAgents() 基础上按 pageSize/page 切片。
@@ -743,16 +771,19 @@ function renderPager() {
   }
 }
 
-// 渲染顶部筛选标签条：全部(总数) / 已注册自定义组(数量) / 未分组 / ⚠ 离线(数量) / + 新建分组
+// 渲染顶部筛选标签条：全部(总数) / 已注册自定义组(数量) / 未分组 / ⚠ 离线(数量) / 平台筛选 / + 新建分组
 function renderGroupTabs() {
   const el = document.getElementById('groupTabs');
-  const total = state.agents.length;
-  const offlineCount = state.agents.filter(a => !a.online).length;
-  const ungroupedCount = state.agents.filter(a => a.online && !a.group).length;
+  // 分组计数跟随当前平台筛选，保证标签数字和可见列表一致
+  const os = state.osFilter || 'all';
+  const osAgents = os === 'all' ? state.agents : state.agents.filter(a => osKind(a) === os);
+  const total = osAgents.length;
+  const offlineCount = osAgents.filter(a => !a.online).length;
+  const ungroupedCount = osAgents.filter(a => a.online && !a.group).length;
 
   // 每个自定义组的"在线成员"计数
   const groupCounts = {};
-  for (const a of state.agents) {
+  for (const a of osAgents) {
     if (a.online && a.group) {
       groupCounts[a.group] = (groupCounts[a.group] || 0) + 1;
     }
@@ -790,6 +821,14 @@ function renderGroupTabs() {
   }
   html += tabHTML('未分组', ungroupedCount, { muted: true });
   html += tabHTML(OFFLINE_GROUP, offlineCount, { offline: true });
+  // 平台筛选：全部 / Linux / Windows（与分组筛选叠加，状态仅本浏览器持久化）
+  const winCount = state.agents.filter(a => osKind(a) === 'win').length;
+  const linCount = state.agents.length - winCount;
+  html += `<span class="os-filter-bar" id="osFilterBar">` +
+    `<button class="os-tab${os === 'all' ? ' active' : ''}" data-os="all" title="显示全部平台">全部系统 <span class="gt-count">${state.agents.length}</span></button>` +
+    `<button class="os-tab${os === 'linux' ? ' active' : ''}" data-os="linux" title="仅显示 Linux 机器">🐧 Linux <span class="gt-count">${linCount}</span></button>` +
+    `<button class="os-tab${os === 'win' ? ' active' : ''}" data-os="win" title="仅显示 Windows 机器">🪟 Windows <span class="gt-count">${winCount}</span></button>` +
+    `</span>`;
   // 始终排在最后的新建分组按钮
   html += `<button class="group-tab new-group" id="newGroupBtn" title="新建分组">+ 新建分组</button>`;
   // IP 模糊显示切换键（仅本浏览器生效，刷新不丢）
@@ -809,6 +848,15 @@ function renderGroupTabs() {
       const g = act.dataset.group;
       if (act.dataset.act === 'rename') groupRename(g);
       else groupDelete(g);
+    };
+  });
+  el.querySelectorAll('.os-tab').forEach(btn => {
+    btn.onclick = () => {
+      state.osFilter = btn.dataset.os;
+      localStorage.setItem('yufu_os_filter', state.osFilter);
+      state.page = 1;
+      renderGroupTabs();
+      requestRender();
     };
   });
   const newBtn = document.getElementById('newGroupBtn');
@@ -927,8 +975,9 @@ function cardInner(a) {
   const alias = a.alias || a.hostname || a.uuid.slice(0, 8);
   const code = a.country_code || (isPrivateIP(a.ip) ? '内网' : '');
   const loc = a.country ? (a.country.replace(stripFlagEmoji(a.country) || '', '').trim()) : '';
-  // 发行版官方 logo（仅图标、无文字）+ 自托管国旗
-  const osName = a.platform || a.os || 'Linux';
+  // 发行版/系统官方 logo + 平台徽标 + 自托管国旗
+  const isWin = osKind(a) === 'win';
+  const osName = isWin ? 'Windows' : (a.platform || a.os || 'Linux');
   const distroImg = distroIcon(a.platform, a.os, osName);
   const flagImg = flagImage(a.country_code, loc);
 
@@ -947,7 +996,7 @@ function cardInner(a) {
       </div>
     </div>
     <div class="card-meta">
-      <span class="card-os">${distroImg}</span>
+      <span class="card-os">${distroImg}${osBadge(a)}</span>
       <span>${flagImg} ${escapeHtml(loc)} ${code ? '(' + escapeHtml(code) + ')' : ''}</span>
       <span>⏱️ ${fmtUptime(a.uptime)}</span>
     </div>
@@ -1142,7 +1191,7 @@ function listRowHTML(a) {
       <td><span class="dot ${a.online ? 'on' : 'off'}"></span> <span class="status-text ${a.online ? 'on' : 'off'}">${a.online ? '在线' : '离线'}</span></td>
       <td><input class="list-name" data-uuid="${escapeHtml(a.uuid)}" value="${escapeHtml(alias)}" title="点击编辑别名"></td>
       <td><span class="flag">${flagImg}</span>${escapeHtml(loc)} ${code ? '(' + escapeHtml(code) + ')' : ''}<br>${ipBlockHTML(a)}</td>
-      <td>${escapeHtml(fmtConfig(a))}</td>
+      <td>${osBadge(a)} ${escapeHtml(osShortName(a))}<br>${escapeHtml(fmtConfig(a))}</td>
       <td>${fmtUptime(a.uptime)}${cdHtml}</td>
       <td>
         <div>CPU ${a.cpu.toFixed(1)}% <span class="mini-bar"><div class="bar-cpu" style="width:${percent(a.cpu, 100)}%"></div></span></div>
@@ -1418,6 +1467,14 @@ function b64dec(b64) { return decodeURIComponent(escape(atob(b64))); }
 function openSSH(uuid) {
   if (isVisitor()) return;
   termUUID = uuid;
+  const a = state.agents.find(x => x.uuid === uuid);
+  const win = a && osKind(a) === 'win';
+  const hintEl = document.getElementById('sshPassHint');
+  if (hintEl) {
+    hintEl.textContent = win
+      ? '🪟 目标为 Windows 主机，连接后进入 PowerShell 终端（命令按 PowerShell 语法执行）。'
+      : '🐧 目标为 Linux 主机，连接后进入 Bash 终端（命令按 Shell 语法执行）。';
+  }
   document.getElementById('sshPassInput').value = '';
   document.getElementById('sshPassErr').textContent = '';
   document.getElementById('sshPassModal').classList.remove('hidden');
@@ -1454,7 +1511,9 @@ function startTerminal(uuid, password) {
   term.open(box);
   termFit.fit();
   term.focus();
-  document.getElementById('termTitle').textContent = 'Web SSH — ' + uuid.slice(0, 8);
+  const termAgent = state.agents.find(x => x.uuid === uuid);
+  const termWin = termAgent && osKind(termAgent) === 'win';
+  document.getElementById('termTitle').textContent = 'Web SSH (' + (termWin ? '🪟 Windows PowerShell' : '🐧 Linux Bash') + ') — ' + uuid.slice(0, 8);
   document.getElementById('termModal').classList.remove('hidden');
 
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -1895,7 +1954,11 @@ async function openBatchCmd() {
   const m = openCenterModal('批量命令（已选 ' + uuids.length + ' 台）');
   const hint = document.createElement('div');
   hint.className = 'gp-hint';
-  hint.textContent = '在每台机器上以交互式 shell 执行下方脚本（支持多行）。提权请用 sudo -n（非交互），失败会自动退回普通用户。需要 Web SSH 密码。';
+  const byUUID = new Map(state.agents.map(a => [a.uuid, a]));
+  const winSel = uuids.filter(u => { const a = byUUID.get(u); return a && osKind(a) === 'win'; }).length;
+  const linSel = uuids.length - winSel;
+  hint.textContent = '在每台机器上以交互式 shell 执行下方脚本（支持多行），需要 Web SSH 密码。' +
+    '已选平台：🐧 Linux ' + linSel + ' 台（Bash 执行，提权用 sudo -n） / 🪟 Windows ' + winSel + ' 台（PowerShell 执行，请以管理员 PowerShell 语法编写）。';
   m.box.insertBefore(hint, m.box.querySelector('.gp-actions'));
 
   const ta = document.createElement('textarea');

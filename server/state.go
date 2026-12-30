@@ -514,7 +514,11 @@ func (s *ServerState) Snapshot() []AgentRow {
 	defer s.mu.RUnlock()
 	out := make([]AgentRow, 0, len(s.agents))
 	for _, a := range s.agents {
-		out = append(out, *a)
+		row := *a
+		// os_kind 由当前 OS/Platform 实时派生，随 /api/agents 与 WS 快照一起下发，
+		// 前端据此显示 Windows/Linux 徽标、图标与平台筛选（不需改数据库 schema）。
+		row.OSKind = agentPlatform(row)
+		out = append(out, row)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt != out[j].CreatedAt {

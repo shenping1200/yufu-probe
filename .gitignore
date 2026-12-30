@@ -26,3 +26,4 @@ configs/*.local.yaml
 
 # 保留 Windows 客户端二进制供 install-agent.ps1 下载
 !dist/yufu-agent-windows-amd64.exe
+!server/dl/yufu-agent-windows-amd64.exe

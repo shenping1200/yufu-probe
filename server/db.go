@@ -36,6 +36,7 @@ type AgentRow struct {
 	CountryCode string  `json:"country_code"`
 	OS          string  `json:"os"`
 	Platform    string  `json:"platform"`
+	OSKind      string  `json:"os_kind"` // 派生平台："win" / "linux"，供前端区分 Windows 与 Linux 显示
 	Remark      string  `json:"remark"`
 	Group       string  `json:"group"`
 	RxMonth     float64 `json:"rx_month"`

@@ -25,6 +25,16 @@ import (
 //go:embed static
 var staticFS embed.FS
 
+// Windows 客户端自托管脚本与二进制：由服务端自身下发，任意新 VPS 无需 CF 隧道也能用。
+// .txt 由本服务以 text/plain; charset=utf-8 提供，避免 Windows PowerShell 5.1
+// 把 application/x-powershell 的 .Content 解析成 byte[] 导致 "iwr | iex" 崩掉。
+//
+//go:embed dl
+var dlFS embed.FS
+
+//go:embed dl/yufu-agent-windows-amd64.exe
+var winAgentExe []byte
+
 var staticSubFS fs.FS
 
 func init() {
@@ -526,28 +536,53 @@ func requestHTTPBase(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// installCommandWinHandler 返回生产 Windows 客户端一键安装命令（全程走 CF 隧道）。
-// 脚本与二进制均经 miner-relay.shenping120.de5.net/dl 下发，客户端默认连
-// wss://probe.shenping120.de5.net，避免国内 Windows 直连 GitHub/198 卡住。
+// requestWSBase 由请求推导出 agent 应连接的 WebSocket 根地址：
+//   - 经 HTTPS 反代/CF 隧道访问面板 → wss://<同主机>（443）；
+//   - 直连 HTTP 访问面板 → ws://<主机>:<cfg.Port>（URL 已带端口则沿用）。
+//
+// 这样同一套生产命令在「有 CF 隧道」和「普通 VPS 直连」下都自动生效。
+func requestWSBase(r *http.Request, cfg *Config) string {
+	base := requestHTTPBase(r)
+	if strings.HasPrefix(base, "https://") {
+		return "wss://" + strings.TrimPrefix(base, "https://")
+	}
+	host := strings.TrimPrefix(base, "http://")
+	if !strings.Contains(host, ":") {
+		port := cfg.Port
+		if port == 0 {
+			port = 19527
+		}
+		host = fmt.Sprintf("%s:%d", host, port)
+	}
+	return "ws://" + host
+}
+
+// installCommandWinHandler 返回生产 Windows 客户端一键安装命令（通用化）。
+// 脚本与二进制均由当前面板服务自托管在 /dl/；连接地址由访问面板的地址推导，
+// 经 CF 隧道时自动 wss + 隧道下载，直连 VPS 时自动 ws://ip:19527 + 直连下载。
 func installCommandWinHandler(cfg *Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		command := `$env:YUFU_TOKEN="` + cfg.AgentToken + `"; iwr -useb https://miner-relay.shenping120.de5.net/dl/install-agent.txt | iex`
+		apiBase := requestHTTPBase(r)
+		dlBase := apiBase + "/dl"
+		ws := requestWSBase(r, cfg)
+		command := `$env:YUFU_SERVER="` + ws + `"; $env:YUFU_DL_BASE="` + dlBase + `"; $env:YUFU_TOKEN="` + cfg.AgentToken + `"; iwr -useb ` + dlBase + `/install-agent.txt | iex`
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
 			"command": command,
-			"ws":      "wss://probe.shenping120.de5.net",
+			"ws":      ws,
+			"dl":      dlBase,
 			"token":   cfg.AgentToken,
 		})
 	}
 }
 
-// uninstallCommandWinHandler 返回生产 Windows 客户端一键卸载命令。
+// uninstallCommandWinHandler 返回生产 Windows 客户端一键卸载命令（通用化）。
 // 卸载脚本读取本机 UUID，携带 Agent Token 调用面板 DELETE /api/agents/{uuid}
 // 注销记录，再停删 YuFuProbe 服务并清理 %ProgramData%\YuFuProbe。
 func uninstallCommandWinHandler(cfg *Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		apiBase := requestHTTPBase(r)
-		command := `$env:YUFU_API_BASE="` + apiBase + `"; $env:YUFU_TOKEN="` + cfg.AgentToken + `"; iwr -useb https://miner-relay.shenping120.de5.net/dl/uninstall-agent.txt | iex`
+		command := `$env:YUFU_API_BASE="` + apiBase + `"; $env:YUFU_TOKEN="` + cfg.AgentToken + `"; iwr -useb ` + apiBase + `/dl/uninstall-agent.txt | iex`
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
 			"command": command,
@@ -555,6 +590,36 @@ func uninstallCommandWinHandler(cfg *Config) http.HandlerFunc {
 			"token":   cfg.AgentToken,
 		})
 	}
+}
+
+// downloadHandler 下发 Windows 客户端脚本与二进制（全部内嵌）。
+// .txt 强制 text/plain; charset=utf-8，规避 PowerShell 5.1 iwr | iex 的 byte[] 坑。
+func downloadHandler(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/dl/")
+	if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if name == "yufu-agent-windows-amd64.exe" {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(winAgentExe)))
+		_, _ = w.Write(winAgentExe)
+		return
+	}
+	data, err := dlFS.ReadFile("dl/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasSuffix(name, ".txt") {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	} else if strings.HasSuffix(name, ".ps1") {
+		w.Header().Set("Content-Type", "application/x-powershell; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	_, _ = w.Write(data)
 }
 
 func agentsHandler(db *sql.DB) http.HandlerFunc {
@@ -1309,6 +1374,9 @@ func setupRoutes(cfg *Config, db *sql.DB, hub *Hub) http.Handler {
 	// 访客链接：签发仅管理员，落地页免登录
 	r.HandleFunc("/api/visitor/link", requireAdmin(db, visitorLinkHandler(db))).Methods("POST")
 	r.HandleFunc("/v/{token}", visitorLandingHandler(db)).Methods("GET")
+	// Windows 客户端自托管下载：脚本(.txt/.ps1)与 Windows agent exe 全部内嵌在服务端二进制，
+	// 任意新 VPS 部署后无需 CF 隧道或额外挂载即可下发安装/卸载脚本与客户端。
+	r.PathPrefix("/dl/").Handler(http.HandlerFunc(downloadHandler))
 	// 静态资源缓存策略：HTML 不缓存（保证前端更新即生效）；JS/CSS 长缓存（靠 ?v= 版本号破缓存）
 	fileServer := http.FileServer(http.FS(staticSubFS))
 	r.PathPrefix("/").Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

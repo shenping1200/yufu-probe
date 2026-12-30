@@ -137,7 +137,7 @@
         </div>
       </div>
       <div id="installPaneWin" style="display:none">
-        <p style="color:var(--text-2);font-size:13px;margin:-4px 0 8px">在 Windows 上以管理员身份打开 PowerShell 粘贴执行，全程走 CF 隧道（含开机自启 + 崩溃自启）。</p>
+        <p style="color:var(--text-2);font-size:13px;margin:-4px 0 8px">在 Windows 上以管理员身份打开 PowerShell 粘贴执行。命令按当前面板地址自动生成：经 CF 隧道访问时自动走隧道，普通 VPS 直连时自动直连；脚本与客户端均由探针服务器自托管（含开机自启 + 崩溃自启）。</p>
         <label style="display:block;font-size:12px;color:var(--text-2);margin-bottom:4px">安装命令（管理员 PowerShell）</label>
         <textarea id="installCmdTextWin" rows="3" readonly style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;width:100%;box-sizing:border-box;background:var(--bg-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px;resize:vertical"></textarea>
         <div class="modal-actions" style="margin-top:8px">
@@ -159,6 +159,7 @@
     <div class="modal-box">
       <h3>Web SSH 连接</h3>
       <p style="color:var(--text-2);font-size:13px;margin:-4px 0 8px">请输入 Web SSH 密码（服务端设置，连续错误 5 次将锁定该客户端 24 小时）。</p>
+      <div id="sshPassHint" style="color:var(--primary);font-size:12px;margin:-2px 0 10px"></div>
       <input id="sshPassInput" type="password" placeholder="SSH 密码" autocomplete="off">
       <div id="sshPassErr" class="err"></div>
       <div class="modal-actions">
@@ -295,7 +296,7 @@
 <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
-<script src="/app.js?v=56"></script>
+<script src="/app.js?v=57"></script>
   <div id="batchBar" class="batch-bar" style="display:none"></div>
 
 </body>

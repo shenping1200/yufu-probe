@@ -709,3 +709,32 @@ button.danger:hover { background: var(--danger); color: #fff; }
 .deploy-pause-label { font-size: 14px; font-weight: 600; }
 .deploy-pause.is-paused { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.5); }
 .deploy-pause.is-paused .deploy-pause-label::after { content: '（已暂停 · 规则已保留）'; font-size: 12px; font-weight: 400; color: #f59e0b; margin-left: 8px; }
+
+/* ---------- 平台区分：Linux / Windows 徽标与顶部平台筛选 ---------- */
+.os-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 800; letter-spacing: .3px; line-height: 1;
+  padding: 2px 5px; border-radius: 4px; vertical-align: middle; flex: none;
+  border: 1px solid transparent;
+}
+.os-badge.win { color: #fff; background: #0078D4; border-color: #0078D4; }
+.os-badge.linux { color: var(--text-2); background: var(--bg-3); border-color: var(--border); }
+.os-filter-bar {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding-left: 8px; margin-left: 2px; border-left: 1px solid var(--border);
+}
+.os-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; font-size: 12px; font-weight: 600;
+  border: 1px solid var(--border); border-radius: 20px;
+  background: var(--bg-2); color: var(--text-2); cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.os-tab:hover { border-color: var(--primary); color: var(--text); }
+.os-tab .gt-count {
+  font-size: 11px; font-weight: 700; line-height: 1;
+  background: var(--bg-3); color: var(--text-2);
+  border-radius: 10px; padding: 2px 7px; min-width: 18px; text-align: center;
+}
+.os-tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.os-tab.active .gt-count { background: rgba(255,255,255,.22); color: #fff; }
