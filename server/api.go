@@ -1044,8 +1044,9 @@ func agentWSHandler(cfg *Config, db *sql.DB, hub *Hub) http.HandlerFunc {
 			// 供 Web SSH 终端网关按 uuid 找到目标客户端并下发 shell 指令。
 			if agentUUID == "" {
 				agentUUID = rep.UUID
+				client.setPlatform(rep.Platform, rep.OS)
 				hub.addAgent(agentUUID, client)
-				log.Printf("[ws] agent %s 已登记，Web SSH 可用", agentUUID)
+				log.Printf("[ws] agent %s 已登记，Web SSH 可用（platform=%s）", agentUUID, rep.Platform)
 			}
 			// 地理定位优先用公网 IPv4，其次 v6，再其次老字段 public_ip，
 			// 缺失时回退到上报的内网 IP

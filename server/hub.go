@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,18 @@ type Client struct {
 	// lastRead 最后成功读取时间（UnixNano），看门狗用：agent 连接若长时间无任何读活动
 	// （对端消失但写缓冲仍接受、safePing 不报错），由 ping 协程主动关闭，避免 goroutine 永久泄漏。
 	lastRead atomic.Int64
+	// platform 由 agent 首次上报的 platform/os 填充，用于区分 Linux 与 Windows 终端/命令下发方式。
+	platform atomic.Value // string
+}
+
+func (c *Client) setPlatform(plat, osName string) {
+	v := strings.ToLower(strings.TrimSpace(plat + " " + osName))
+	c.platform.Store(v)
+}
+
+func (c *Client) isWindows() bool {
+	v, _ := c.platform.Load().(string)
+	return strings.Contains(v, "windows")
 }
 
 // Hub 管理所有 viewer（浏览器）连接，负责向它们广播实时数据；

@@ -250,6 +250,31 @@ func buildExecScript(command, tag string) string {
 	return b.String()
 }
 
+// winPSPrefix 与 Windows 客户端 shell_windows.go 保持一致：
+// 服务端把整段 PowerShell 驱动脚本编码成一条 base64 消息下发，避免 3KB 切片拆散脚本。
+const winPSPrefix = "__YUFU_WIN_PS__"
+
+// buildWindowsExecScript 生成 Windows 客户端的 PowerShell 驱动脚本。
+// 输出格式与 Linux 版一致（两次 tok 边界 + EXIT=<码>），因此共用 parseExecOutput / cleanExecOutput。
+func buildWindowsExecScript(command, tok string) string {
+	var d strings.Builder
+	d.WriteString("$OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8\n")
+	d.WriteString("$ProgressPreference = 'SilentlyContinue'\n")
+	d.WriteString("$global:LASTEXITCODE = 0\n")
+	d.WriteString("Write-Output '" + tok + "'\n")
+	d.WriteString("$__yufuCode = 0\n")
+	d.WriteString("try {\n")
+	d.WriteString(command + "\n")
+	d.WriteString("$__yufuCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }\n")
+	d.WriteString("} catch {\n")
+	d.WriteString("Write-Output $_.Exception.Message\n")
+	d.WriteString("$__yufuCode = 1\n")
+	d.WriteString("}\n")
+	d.WriteString("Write-Output \"EXIT=$__yufuCode\"\n")
+	d.WriteString("Write-Output '" + tok + "'\n")
+	return winPSPrefix + base64.StdEncoding.EncodeToString([]byte(d.String()))
+}
+
 // writeB64Heredoc 以 base64 heredoc 的形式把 content 写到目标机的 path。
 // base64 必须按行折叠：PTY 处于规范（canonical）模式时，tty 行缓冲对单行有 4096 字节
 // 上限，超长的一行会被内核丢弃/截断，几 KB 的部署脚本就会静默损坏。
@@ -305,17 +330,24 @@ func runExec(agent *Client, agentUUID, command string, timeout time.Duration, da
 		_ = agent.safeWrite(closeMsg)
 	}
 
-	// 2) 按 3KB 切片注入（模拟键盘输入；同一 stdin 流按序到达，切片边界无所谓）
-	script := buildExecScript(command, tag)
-	const chunk = 3000
-	for i := 0; i < len(script); i += chunk {
-		end := i + chunk
-		if end > len(script) {
-			end = len(script)
+	// 2) 注入命令：Windows 走 PowerShell 单条整块下发；Linux 沿用按 3KB 切片注入 PTY
+	var payloads []string
+	if agent.isWindows() {
+		payloads = []string{buildWindowsExecScript(command, ses.tok)}
+	} else {
+		script := buildExecScript(command, tag)
+		const chunk = 3000
+		for i := 0; i < len(script); i += chunk {
+			end := i + chunk
+			if end > len(script) {
+				end = len(script)
+			}
+			payloads = append(payloads, script[i:end])
 		}
-		payload := base64.StdEncoding.EncodeToString([]byte(script[i:end]))
-		fwd, _ := json.Marshal(map[string]string{"action": "shell_input", "session": ses.sid, "data": payload})
-	if err := agent.safeWrite(fwd); err != nil {
+	}
+	for _, p := range payloads {
+		fwd, _ := json.Marshal(map[string]string{"action": "shell_input", "session": ses.sid, "data": base64.StdEncoding.EncodeToString([]byte(p))})
+		if err := agent.safeWrite(fwd); err != nil {
 			closeShell()
 			return ExecResult{UUID: ses.uuid, Status: "error", Error: "注入命令失败: " + err.Error()}
 		}

@@ -25,6 +25,10 @@ type AgentConfig struct {
 }
 
 func main() {
+	runAsService(runAgent)
+}
+
+func runAgent() {
 	configPath := flag.String("config", "configs/agent.yaml", "config file")
 	serverFlag := flag.String("server", "", "server ws/wss url, e.g. ws://1.2.3.4:8080")
 	tokenFlag := flag.String("token", "", "agent token")

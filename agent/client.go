@@ -5,19 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"os"
 	"os/exec"
 	"sync"
 	"time"
 
-	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
 )
 
-// shellSession 表示一个活动的 Web SSH 会话（一台客户端上可同时存在多个）
+// shellSession 表示一个活动的 Web SSH 会话（一台客户端上可同时存在多个）。
+// 读写/调尺寸/关闭由各平台实现提供：Linux 用 PTY + /bin/bash，Windows 用管道 + PowerShell。
 type shellSession struct {
-	pty *os.File
-	cmd *exec.Cmd
+	read   func([]byte) (int, error)
+	write  func([]byte) error
+	resize func(cols, rows int)
+	close  func()
+	cmd    *exec.Cmd
 }
 
 // buildMsg 把一次快照序列化为上报消息
@@ -150,7 +152,7 @@ func (r *Reporter) readLoop(c *websocket.Conn) {
 	}
 }
 
-// handleShellOpen 在服务端下发指令时，于本机起一个 PTY shell，并把输出回传
+// handleShellOpen 在服务端下发指令时，于本机起一个 shell，并把输出回传
 func (r *Reporter) handleShellOpen(session string, cols, rows int) {
 	if cols <= 0 {
 		cols = 80
@@ -158,22 +160,20 @@ func (r *Reporter) handleShellOpen(session string, cols, rows int) {
 	if rows <= 0 {
 		rows = 24
 	}
-	cmd := exec.Command("/bin/bash", "-l")
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+	s, err := startShell(r, session, cols, rows)
 	if err != nil {
 		r.sendShellData(session, []byte("\r\n[!] 无法启动 shell: "+err.Error()+"\r\n"))
 		return
 	}
 	r.mu.Lock()
-	r.sessions[session] = &shellSession{pty: f, cmd: cmd}
+	r.sessions[session] = s
 	r.mu.Unlock()
 
 	// 读 shell 输出并回传
 	go func() {
 		buf := make([]byte, 4096)
 		for {
-			n, err := f.Read(buf)
+			n, err := s.read(buf)
 			if n > 0 {
 				r.sendShellData(session, buf[:n])
 			}
@@ -187,8 +187,10 @@ func (r *Reporter) handleShellOpen(session string, cols, rows int) {
 	}()
 	// 等待 shell 进程结束
 	go func() {
-		cmd.Wait()
-		f.Close()
+		if s.cmd != nil {
+			s.cmd.Wait()
+		}
+		s.close()
 	}()
 }
 
@@ -204,10 +206,10 @@ func (r *Reporter) handleShellInput(session, b64 string) {
 	if err != nil {
 		return
 	}
-	s.pty.Write(raw)
+	_ = s.write(raw)
 }
 
-// handleShellResize 调整 PTY 窗口尺寸（浏览器终端缩放时下发）
+// handleShellResize 调整终端窗口尺寸（浏览器终端缩放时下发）
 func (r *Reporter) handleShellResize(session string, cols, rows int) {
 	if cols <= 0 || rows <= 0 {
 		return
@@ -215,26 +217,19 @@ func (r *Reporter) handleShellResize(session string, cols, rows int) {
 	r.mu.Lock()
 	s := r.sessions[session]
 	r.mu.Unlock()
-	if s == nil || s.pty == nil {
+	if s == nil || s.resize == nil {
 		return
 	}
-	pty.Setsize(s.pty, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+	s.resize(cols, rows)
 }
 
-// handleShellClose 关闭指定会话（杀掉 shell 进程、关 PTY）
+// handleShellClose 关闭指定会话（杀掉 shell 进程、关掉管道/PTY）
 func (r *Reporter) handleShellClose(session string) {
 	r.mu.Lock()
 	s := r.sessions[session]
 	delete(r.sessions, session)
 	r.mu.Unlock()
-	if s != nil {
-		if s.pty != nil {
-			s.pty.Close()
-		}
-		if s.cmd != nil && s.cmd.Process != nil {
-			s.cmd.Process.Kill()
-		}
-	}
+	killShell(s)
 }
 
 // killAllSessions 关闭全部活动会话（连接断开/重连时调用）
@@ -244,12 +239,19 @@ func (r *Reporter) killAllSessions() {
 	r.sessions = make(map[string]*shellSession)
 	r.mu.Unlock()
 	for _, s := range sessions {
-		if s.pty != nil {
-			s.pty.Close()
-		}
-		if s.cmd != nil && s.cmd.Process != nil {
-			s.cmd.Process.Kill()
-		}
+		killShell(s)
+	}
+}
+
+func killShell(s *shellSession) {
+	if s == nil {
+		return
+	}
+	if s.close != nil {
+		s.close()
+	}
+	if s.cmd != nil && s.cmd.Process != nil {
+		s.cmd.Process.Kill()
 	}
 }
 
