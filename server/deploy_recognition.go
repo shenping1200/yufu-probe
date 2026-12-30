@@ -11,6 +11,10 @@ import (
 // 完全沿用原有的「退出码 + success_keywords」逻辑，互不干扰。
 const cfrelayDeploySignature = "[矿机部署] 开始时间:"
 
+// Windows 挖矿脚本（win-boot.txt + win-mine-cf-proxy.ps1）的输出特征。
+// 只有命中这个签名时才启用 Windows 专属的成功判定，不影响 Linux 规则与老脚本。
+const winDeploySignature = "===== MINER:"
+
 const (
 	cfrelaySuccessJob   = "new job from 127.0.0.1:3333"
 	cfrelayFailNoJob    = "矿池回包: 尚未收到"
@@ -24,6 +28,10 @@ const (
 //  3. 新增：识别到 CF 中继版挖矿脚本输出时，额外要求三项进程 PID 有效且已收到矿池 new job。
 func deploySuccess(res ExecResult, successKeywords string) bool {
 	if res.Status != "ok" || res.ExitCode != 0 {
+		return false
+	}
+	// 一键启动脚本所有下载源都失败时的硬失败标记，与脚本签名无关
+	if strings.Contains(res.Stdout, "ALL_SRC_FAILED") {
 		return false
 	}
 	if successKeywords != "" {
@@ -44,7 +52,31 @@ func deploySuccess(res ExecResult, successKeywords string) bool {
 			res.UUID, res.Status, res.ExitCode)
 		return false
 	}
+	if strings.Contains(res.Stdout, winDeploySignature) && !winDeployOK(res.Stdout) {
+		log.Printf("[deploy] 机器 %s Windows 挖矿脚本服务未就绪或有失败标记，判失败（status=%s exit=%d）",
+			res.UUID, res.Status, res.ExitCode)
+		return false
+	}
 	return true
+}
+
+// winDeployOK 校验 Windows 挖矿脚本是否真的部署成功：
+// 必须无下载失败标记，且 CfRelay 与 XmrMiner 两个服务都处于 Running 状态。
+func winDeployOK(stdout string) bool {
+	if strings.Contains(stdout, "ALL_SRC_FAILED") || strings.Contains(stdout, "[X]") {
+		return false
+	}
+	okRelay, okMiner := false, false
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "CfRelay") && strings.Contains(line, "Running") {
+			okRelay = true
+		}
+		if strings.HasPrefix(line, "XmrMiner") && strings.Contains(line, "Running") {
+			okMiner = true
+		}
+	}
+	return okRelay && okMiner
 }
 
 // cfrelayDeployOK 校验 CF 中继版挖矿脚本是否真的部署成功。

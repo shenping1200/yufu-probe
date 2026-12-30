@@ -507,6 +507,56 @@ func installCommandHandler(cfg *Config) http.HandlerFunc {
 	}
 }
 
+// requestHTTPBase 由请求推导出面板的 http(s) 根地址（兼容公网域名/反代），
+// 供 Windows 卸载脚本回调 DELETE /api/agents/{uuid} 使用。
+func requestHTTPBase(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if fp := r.Header.Get("X-Forwarded-Proto"); fp == "https" {
+		scheme = "https"
+	} else if fp == "http" {
+		scheme = "http"
+	}
+	host := r.Host
+	if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
+		host = fh
+	}
+	return scheme + "://" + host
+}
+
+// installCommandWinHandler 返回生产 Windows 客户端一键安装命令（全程走 CF 隧道）。
+// 脚本与二进制均经 miner-relay.shenping120.de5.net/dl 下发，客户端默认连
+// wss://probe.shenping120.de5.net，避免国内 Windows 直连 GitHub/198 卡住。
+func installCommandWinHandler(cfg *Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		command := `$env:YUFU_TOKEN="` + cfg.AgentToken + `"; iwr -useb https://miner-relay.shenping120.de5.net/dl/install-agent.txt | iex`
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"command": command,
+			"ws":      "wss://probe.shenping120.de5.net",
+			"token":   cfg.AgentToken,
+		})
+	}
+}
+
+// uninstallCommandWinHandler 返回生产 Windows 客户端一键卸载命令。
+// 卸载脚本读取本机 UUID，携带 Agent Token 调用面板 DELETE /api/agents/{uuid}
+// 注销记录，再停删 YuFuProbe 服务并清理 %ProgramData%\YuFuProbe。
+func uninstallCommandWinHandler(cfg *Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		apiBase := requestHTTPBase(r)
+		command := `$env:YUFU_API_BASE="` + apiBase + `"; $env:YUFU_TOKEN="` + cfg.AgentToken + `"; iwr -useb https://miner-relay.shenping120.de5.net/dl/uninstall-agent.txt | iex`
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"command": command,
+			"api":     apiBase,
+			"token":   cfg.AgentToken,
+		})
+	}
+}
+
 func agentsHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		list := live.Snapshot()
@@ -1218,6 +1268,8 @@ func setupRoutes(cfg *Config, db *sql.DB, hub *Hub) http.Handler {
 	r.HandleFunc("/api/me", requireLogin(db, meHandler(cfg, db))).Methods("GET")
 	r.HandleFunc("/api/install-command", requireAdmin(db, installCommandHandler(cfg))).Methods("GET")
 	r.HandleFunc("/api/uninstall-command", requireAdmin(db, uninstallCommandHandler(cfg))).Methods("GET")
+	r.HandleFunc("/api/install-command-win", requireAdmin(db, installCommandWinHandler(cfg))).Methods("GET")
+	r.HandleFunc("/api/uninstall-command-win", requireAdmin(db, uninstallCommandWinHandler(cfg))).Methods("GET")
 	r.HandleFunc("/api/agents", requireLogin(db, agentsHandler(db))).Methods("GET")
 	r.HandleFunc("/api/agents/{uuid}/alias", requireAdmin(db, aliasHandler(db))).Methods("PUT")
 	r.HandleFunc("/api/agents/{uuid}", requireAdmin(db, updateAgentHandler(db))).Methods("PATCH")
