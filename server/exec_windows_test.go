@@ -17,9 +17,16 @@ func TestBuildWindowsExecScript(t *testing.T) {
 		t.Fatalf("base64 解码失败: %v", err)
 	}
 	body := string(decoded)
-	for _, want := range []string{"Write-Output '" + tok + "'", "Write-Output '中文测试 OK'", "EXIT=$__yufuCode", "$OutputEncoding"} {
+	userB64 := base64.StdEncoding.EncodeToString([]byte("Write-Output '中文测试 OK'\nGet-Location"))
+	for _, want := range []string{"Write-Output '" + tok + "'", "FromBase64String('" + userB64 + "')", "EXIT=$__yufuCode", "$OutputEncoding", "Start-Process"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("驱动脚本缺少 %q，实际:\n%s", want, body)
+		}
+	}
+	// 驱动脚本自身必须纯 ASCII，避免 PowerShell 5.1 管道按 ANSI 解码乱码
+	for _, r := range body {
+		if r > 127 {
+			t.Fatalf("驱动脚本含非 ASCII 字符 %q", r)
 		}
 	}
 	// 标记与退出码解析必须与 Linux 版一致

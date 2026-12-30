@@ -254,22 +254,32 @@ func buildExecScript(command, tag string) string {
 // 服务端把整段 PowerShell 驱动脚本编码成一条 base64 消息下发，避免 3KB 切片拆散脚本。
 const winPSPrefix = "__YUFU_WIN_PS__"
 
-// buildWindowsExecScript 生成 Windows 客户端的 PowerShell 驱动脚本。
+// buildWindowsExecScript 生成 Windows 客户端的 PowerShell 驱动脚本（纯 ASCII）。
+// 用户命令先 base64 编码嵌入，驱动脚本解码后以 UTF-8 BOM 落盘，再起一个 PowerShell 子进程执行：
+//   - 绕开 PowerShell 5.1 管道按系统代码页解码导致的中文乱码；
+//   - 命令里的 exit <n> 只结束子进程，驱动脚本能拿到真实退出码并输出两次 tok 边界，
+//     不会把常驻终端进程打死，也不会让服务端干等到超时。
+//
 // 输出格式与 Linux 版一致（两次 tok 边界 + EXIT=<码>），因此共用 parseExecOutput / cleanExecOutput。
 func buildWindowsExecScript(command, tok string) string {
+	tag := strings.TrimPrefix(tok, tokRoot+"_EXEC_")
+	b64 := base64.StdEncoding.EncodeToString([]byte(command))
 	var d strings.Builder
 	d.WriteString("$OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8\n")
 	d.WriteString("$ProgressPreference = 'SilentlyContinue'\n")
-	d.WriteString("$global:LASTEXITCODE = 0\n")
 	d.WriteString("Write-Output '" + tok + "'\n")
+	d.WriteString("$__src = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "'))\n")
+	d.WriteString("$__cmdFile = Join-Path $env:TEMP 'yufu_exec_" + tag + ".ps1'\n")
+	d.WriteString("[IO.File]::WriteAllText($__cmdFile, $__src, [Text.UTF8Encoding]::new($true))\n")
 	d.WriteString("$__yufuCode = 0\n")
 	d.WriteString("try {\n")
-	d.WriteString(command + "\n")
-	d.WriteString("$__yufuCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }\n")
+	d.WriteString("  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',\"`\"$__cmdFile`\"\") -NoNewWindow -Wait -PassThru\n")
+	d.WriteString("  $__yufuCode = [int]$p.ExitCode\n")
 	d.WriteString("} catch {\n")
-	d.WriteString("Write-Output $_.Exception.Message\n")
-	d.WriteString("$__yufuCode = 1\n")
+	d.WriteString("  Write-Output $_.Exception.Message\n")
+	d.WriteString("  $__yufuCode = 1\n")
 	d.WriteString("}\n")
+	d.WriteString("Remove-Item -LiteralPath $__cmdFile -Force -ErrorAction SilentlyContinue\n")
 	d.WriteString("Write-Output \"EXIT=$__yufuCode\"\n")
 	d.WriteString("Write-Output '" + tok + "'\n")
 	return winPSPrefix + base64.StdEncoding.EncodeToString([]byte(d.String()))
