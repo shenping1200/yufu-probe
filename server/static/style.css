@@ -313,6 +313,7 @@ header h1 { margin: 0; font-size: 20px; font-weight: 700; }
   .agents-grid { grid-template-columns: 1fr; padding: 0 14px 20px; }
   .summary-cards { padding: 16px 14px; }
   header { padding: 14px 16px; flex-wrap: wrap; gap: 10px; }
+  .header-right { flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 }
 
 /* ---------- 编辑按钮 / 备注 ---------- */
@@ -710,31 +711,25 @@ button.danger:hover { background: var(--danger); color: #fff; }
 .deploy-pause.is-paused { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.5); }
 .deploy-pause.is-paused .deploy-pause-label::after { content: '（已暂停 · 规则已保留）'; font-size: 12px; font-weight: 400; color: #f59e0b; margin-left: 8px; }
 
-/* ---------- 平台区分：Linux / Windows 徽标与顶部平台筛选 ---------- */
-.os-badge {
-  display: inline-flex; align-items: center; justify-content: center;
-  font-size: 10px; font-weight: 800; letter-spacing: .3px; line-height: 1;
-  padding: 2px 5px; border-radius: 4px; vertical-align: middle; flex: none;
-  border: 1px solid transparent;
+/* ---------- 平台区分：系统与国旗同行 + 顶部分段筛选（与视图切换风格一致） ---------- */
+/* 系统图标紧挨国旗，稍留间距避免贴死 */
+.card-os-flag { gap: 6px !important; }
+.card-os-flag .distro-ico, .flag .distro-ico { width: 16px; height: 16px; }
+.agents-table .flag { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
+.os-toggle-ico { width: 16px; height: 16px; flex: none; }
+.os-toggle-ico.win { fill: #0078D4; }
+.os-toggle { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; flex: none; }
+.os-toggle button {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 8px 12px; border: none; border-right: 1px solid var(--border);
+  background: var(--bg-2); color: var(--text-2); cursor: pointer; font-size: 13px;
 }
-.os-badge.win { color: #fff; background: #0078D4; border-color: #0078D4; }
-.os-badge.linux { color: var(--text-2); background: var(--bg-3); border-color: var(--border); }
-.os-filter-bar {
-  display: inline-flex; align-items: center; gap: 6px; flex: none;
-  padding-left: 8px; margin-left: 2px; border-left: 1px solid var(--border);
-}
-.os-tab {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 6px 12px; font-size: 12px; font-weight: 600;
-  border: 1px solid var(--border); border-radius: 20px;
-  background: var(--bg-2); color: var(--text-2); cursor: pointer;
-  transition: background .15s, color .15s, border-color .15s;
-}
-.os-tab:hover { border-color: var(--primary); color: var(--text); }
-.os-tab .gt-count {
+.os-toggle button:last-child { border-right: none; }
+.os-toggle button.active { background: var(--primary); color: #fff; }
+.os-toggle button:not(.active):hover { background: var(--bg-3); color: var(--text); }
+.os-toggle .os-count {
   font-size: 11px; font-weight: 700; line-height: 1;
   background: var(--bg-3); color: var(--text-2);
-  border-radius: 10px; padding: 2px 7px; min-width: 18px; text-align: center;
+  border-radius: 9px; padding: 2px 6px; min-width: 18px; text-align: center;
 }
-.os-tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
-.os-tab.active .gt-count { background: rgba(255,255,255,.22); color: #fff; }
+.os-toggle button.active .os-count { background: rgba(255,255,255,.22); color: #fff; }

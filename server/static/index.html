@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>渔夫探针</title>
 <link rel="icon" type="image/png" href="/icons/favicon.png?v=21">
-<link rel="stylesheet" href="/style.css?v=30">
+<link rel="stylesheet" href="/style.css?v=32">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
 </head>
 <body>
@@ -25,6 +25,11 @@
       <span class="subtitle">实时服务器状态</span>
     </div>
     <div class="header-right">
+      <div class="os-toggle" id="osToggle" title="按平台筛选机器">
+        <button data-os="all" class="active">全部 <span class="os-count">0</span></button>
+        <button data-os="linux" title="仅显示 Linux 机器"><svg class="os-toggle-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C9.2 2 7.4 4.2 7.4 7.1c0 1.4.3 2.3-.2 3.2C6.1 12.4 4.4 14.8 4 17c-.3 1.6-.1 2.9.5 3.8-.9.6-1.5 1.2-1.8 1.8-.3.6 0 1.1.8 1.3 1.5.4 4.3.6 6.5.6 1.3 0 1.7.5 2 .5s.7-.5 2-.5c2.2 0 5-.2 6.5-.6.8-.2 1.1-.7.8-1.3-.3-.6-.9-1.2-1.8-1.8.6-.9.8-2.2.5-3.8-.4-2.2-2.1-4.6-3.2-6.7-.5-.9-.2-1.8-.2-3.2C16.6 4.2 14.8 2 12 2z" fill="#2B303B"/><path d="M12 9.3c-2.4 0-4.1 2.4-4.1 5.4 0 2.8 1.7 4.8 4.1 4.8s4.1-2 4.1-4.8c0-3-1.7-5.4-4.1-5.4z" fill="#fff"/><ellipse cx="10.2" cy="5.9" rx="1" ry="1.35" fill="#fff"/><ellipse cx="13.8" cy="5.9" rx="1" ry="1.35" fill="#fff"/><circle cx="10.4" cy="6.1" r=".5" fill="#1B1D23"/><circle cx="13.6" cy="6.1" r=".5" fill="#1B1D23"/><path d="M10.6 7.5h2.8L12 9.7z" fill="#F5A623"/><path d="M8.2 21.4c-.7.9-1.9 1.3-3 1 1-.5 1.7-1 2.1-1.7zm7.6 0c.7.9 1.9 1.3 3 1-1-.5-1.7-1-2.1-1.7z" fill="#F5A623"/></svg> <span class="os-count">0</span></button>
+        <button data-os="win" title="仅显示 Windows 机器"><svg class="os-toggle-ico win" viewBox="0 0 24 24" aria-hidden="true"><path d="M0 3.449L9.75 2.1v9.451H0m10.949-10.45L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.951-1.801"/></svg> <span class="os-count">0</span></button>
+      </div>
       <button id="installCmdBtn" title="生成并复制 Linux / Windows 客户端一键安装 / 卸载命令" class="primary">📋 生成安装/卸载命令</button>
       <button id="visitorLinkBtn" title="生成只读访客链接（仅查看，不能编辑）" class="primary">🧑‍🤝‍🧑 访客链接</button>
       <div class="view-toggle" id="viewToggle">
@@ -296,7 +301,7 @@
 <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
-<script src="/app.js?v=57"></script>
+<script src="/app.js?v=59"></script>
   <div id="batchBar" class="batch-bar" style="display:none"></div>
 
 </body>
