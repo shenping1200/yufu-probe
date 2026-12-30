@@ -17,6 +17,11 @@ import (
 // 用单条消息整块下发，避免服务端 3KB 切片把脚本拆散；纯 ASCII，绕开 PowerShell 5.1 的管道输入编码问题。
 const winPSPrefix = "__YUFU_WIN_PS__"
 
+// winPromptCmd 用 [Console]::Out 直接写提示符，保证 stdout 重定向到管道时也能显示。
+// powershell.exe -Command - 从管道读 stdin 属于非交互模式，本身不会打印 PS> 提示符，
+// 所以打开终端时先发横幅+提示符，每条交互命令执行完再由 PowerShell 自己补一个提示符。
+const winPromptCmd = "[Console]::Out.Write(('PS ' + (Get-Location).Path + '> '))\r\n"
+
 // startShell 在 Windows 上启动常驻 PowerShell，用标准输入输出管道替代 Unix 伪终端。
 // 中文处理：写入的命令先落盘为带 UTF-8 BOM 的 .ps1 临时文件，再向 stdin 发送纯 ASCII 的
 // dot-source 调用（. 'path'），这样既保留当前会话的 cd/变量，又不受 PowerShell 5.1
@@ -53,13 +58,20 @@ func startShell(r *Reporter, session string, cols, rows int) (*shellSession, err
 		return '_'
 	}, session)
 
-	runPS := func(text string) {
+	runPS := func(text string, interactive bool) {
 		if strings.TrimSpace(text) == "" {
+			if interactive {
+				_, _ = stdin.Write([]byte(winPromptCmd))
+			}
 			return
 		}
 		seq++
 		path := filepath.Join(os.TempDir(), fmt.Sprintf("yufu_ps_%s_%d.ps1", cleanTag, seq))
-		data := append([]byte{0xEF, 0xBB, 0xBF}, []byte(text)...)
+		body := text
+		if interactive {
+			body += "\r\n" + winPromptCmd
+		}
+		data := append([]byte{0xEF, 0xBB, 0xBF}, []byte(body)...)
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			r.sendShellData(session, []byte("\r\n[!] 写入临时脚本失败: "+err.Error()+"\r\n"))
 			return
@@ -76,8 +88,9 @@ func startShell(r *Reporter, session string, cols, rows int) (*shellSession, err
 		lastFile = path
 	}
 
-	// 首行初始化只含 ASCII：统一输出为 UTF-8，进度条不刷屏。
-	_, _ = stdin.Write([]byte("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Continue'\r\n"))
+	// 首行初始化只含 ASCII：统一输出为 UTF-8，进度条不刷屏，并打印首屏提示符。
+	r.sendShellData(session, []byte("[YuFu Probe] Windows PowerShell Web Terminal ready\r\n"))
+	_, _ = stdin.Write([]byte("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Continue'\r\n" + winPromptCmd))
 
 	s := &shellSession{
 		write: func(raw []byte) error {
@@ -91,7 +104,7 @@ func startShell(r *Reporter, session string, cols, rows int) (*shellSession, err
 					r.sendShellData(session, []byte("\r\n[!] 解码脚本失败: "+err.Error()+"\r\n"))
 					return nil
 				}
-				runPS(string(decoded))
+				runPS(string(decoded), false)
 				return nil
 			}
 			// 交互终端输入：按行攒齐后逐行执行，避免半行被当成完整命令
@@ -103,7 +116,7 @@ func startShell(r *Reporter, session string, cols, rows int) (*shellSession, err
 				}
 				line := strings.TrimRight(string(pending[:i]), "\r")
 				pending = pending[i+1:]
-				runPS(line)
+				runPS(line, true)
 			}
 			return nil
 		},
