@@ -107,16 +107,40 @@ func startShell(r *Reporter, session string, cols, rows int) (*shellSession, err
 				runPS(string(decoded), false)
 				return nil
 			}
-			// 交互终端输入：按行攒齐后逐行执行，避免半行被当成完整命令
-			pending = append(pending, raw...)
-			for {
-				i := bytes.IndexByte(pending, '\n')
-				if i < 0 {
-					break
+			// 交互终端输入：xterm.js 回车发的是 \r（不是 \n），且管道模式下
+			// powershell.exe 不会回显输入，所以这里逐字节处理回车/退格/Ctrl+C 并本地回显。
+			// 回显按整块发送，避免把 UTF-8 多字节中文拆成单字节帧导致前端乱码
+			var echoBuf []byte
+			for _, b := range raw {
+				switch {
+				case b == '\r' || b == '\n':
+					line := string(pending)
+					pending = nil
+					runPS(line, true)
+				case b == 0x7f || b == 0x08:
+					if len(pending) > 0 {
+						// 删除最后一个 UTF-8 字符（含其续字节）
+						n := len(pending)
+						for n > 0 && (pending[n-1]&0xC0) == 0x80 {
+							n--
+						}
+						if n > 0 {
+							n--
+						}
+						pending = pending[:n]
+						echoBuf = append(echoBuf, []byte("\b \b")...)
+					}
+				case b == 0x03:
+					pending = nil
+					echoBuf = append(echoBuf, []byte("^C\r\n")...)
+					_, _ = stdin.Write([]byte(winPromptCmd))
+				case b >= 0x20 || b == '\t':
+					pending = append(pending, b)
+					echoBuf = append(echoBuf, b)
 				}
-				line := strings.TrimRight(string(pending[:i]), "\r")
-				pending = pending[i+1:]
-				runPS(line, true)
+			}
+			if len(echoBuf) > 0 {
+				r.sendShellData(session, echoBuf)
 			}
 			return nil
 		},

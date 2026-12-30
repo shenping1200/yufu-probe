@@ -80,7 +80,7 @@ try {
     $tmpExe = Join-Path $InstallDir 'yufu-agent.new.exe'
     if (Test-Path $tmpExe) { Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue }
     # Version query bypasses Cloudflare edge cache so updates always reach the client.
-    Get-File "$Base/yufu-agent-windows-amd64.exe?v=202612302219" $tmpExe
+    Get-File "$Base/yufu-agent-windows-amd64.exe?v=202612302249" $tmpExe
     $sz = (Get-Item $tmpExe).Length
     if ($sz -lt 100000) { Err "Downloaded file too small ($sz bytes), likely invalid." }
     Ok "Agent downloaded ($sz bytes)"
