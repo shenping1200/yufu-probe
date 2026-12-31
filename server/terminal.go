@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -18,6 +21,29 @@ type termSession struct {
 	browser *Client // 浏览器终端连接（用 send 通道推送数据）
 	uuid    string  // 目标客户端 uuid
 	agent   *Client // 目标 agent 连接
+	mu      sync.Mutex
+	pending []byte // 跨帧未拼齐的 UTF-8 尾部字节（Windows 管道按 4KB 分片可能截断汉字）
+}
+
+// splitUTF8Tail 把一段输出拆成「可安全显示的前缀」和「末尾未拼齐的 UTF-8 字节」。
+// Windows 管道不像 Linux 伪终端那样按行缓存，agent 每读 4KB 就发一帧，
+// 一个汉字的 3 个字节可能被切在两帧里；浏览器逐帧解码会解码失败并露出乱码。
+// 服务端按会话暂存末尾不足一个完整字符的字节，等下一帧拼齐后再一起下发。
+func splitUTF8Tail(b []byte) (valid, tail []byte) {
+	if utf8.Valid(b) {
+		return b, nil
+	}
+	// 从头逐个字符解码，停在第一个「不完整或非法」的字节处；
+	// 前面的完整字符都可以安全显示，余下不足一字的字节暂存等下一帧补齐。
+	i := 0
+	for i < len(b) {
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			break
+		}
+		i += size
+	}
+	return b[:i], b[i:]
 }
 
 var (
@@ -36,6 +62,17 @@ func unregisterTerm(sid string) *termSession {
 	ts := termSessions[sid]
 	delete(termSessions, sid)
 	termMu.Unlock()
+	if ts != nil {
+		// 会话结束时把残留的半截字节用替换字符兜底发出，避免丢最后几个字符
+		ts.mu.Lock()
+		left := ts.pending
+		ts.pending = nil
+		ts.mu.Unlock()
+		if len(left) > 0 {
+			clean := bytes.ToValidUTF8(left, []byte("\uFFFD"))
+			ts.browser.writeJSON(map[string]string{"action": "data", "data": base64.StdEncoding.EncodeToString(clean)})
+		}
+	}
 	return ts
 }
 
@@ -60,13 +97,35 @@ func (c *Client) writeJSON(v interface{}) error {
 }
 
 // forwardShellData 由 agentWSHandler 在收到 agent 的 shell_data 时调用：
-// 按会话 id 找到对应浏览器，把 base64 负载原样转发（浏览器端再做 base64 解码写入 xterm）。
+// 按会话 id 找到对应浏览器，先拼齐跨帧截断的 UTF-8 字符，再 base64 编码下发。
 func forwardShellData(session, dataB64 string) {
 	ts := findTerm(session)
 	if ts == nil {
 		return
 	}
-	ts.browser.writeJSON(map[string]string{"action": "data", "data": dataB64})
+	raw, err := base64.StdEncoding.DecodeString(dataB64)
+	if err != nil {
+		// 解码失败时原样透传，维持旧行为，不阻断终端
+		ts.browser.writeJSON(map[string]string{"action": "data", "data": dataB64})
+		return
+	}
+	ts.mu.Lock()
+	buf := append(ts.pending, raw...)
+	valid, tail := splitUTF8Tail(buf)
+	if len(tail) > 4 {
+		// 含非法字节，不能无限缓存：用替换字符兜底后全部发出
+		valid = bytes.ToValidUTF8(buf, []byte("\uFFFD"))
+		tail = nil
+	}
+	if len(tail) > 0 {
+		ts.pending = append([]byte(nil), tail...)
+	} else {
+		ts.pending = nil
+	}
+	ts.mu.Unlock()
+	if len(valid) > 0 {
+		ts.browser.writeJSON(map[string]string{"action": "data", "data": base64.StdEncoding.EncodeToString(valid)})
+	}
 }
 
 // notifyAgentGone 在 agent 断开时调用：关闭该 agent 名下所有活动终端，通知浏览器会话结束。

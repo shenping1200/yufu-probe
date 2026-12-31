@@ -1505,6 +1505,7 @@ function closeTerminal(delay) {
 function startTerminal(uuid, password) {
   term = new Terminal({
     cursorBlink: true,
+    convertEol: true, // Windows 管道输出常只有换行不带回车，自动补回车避免阶梯状错行
     fontSize: 14,
     fontFamily: 'ui-monospace,Menlo,Consolas,monospace',
     theme: { background: '#1e1e1e', foreground: '#f0f0f0' },
