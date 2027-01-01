@@ -19,6 +19,10 @@ const (
 	cfrelaySuccessJob   = "new job from 127.0.0.1:3333"
 	cfrelayFailNoJob    = "矿池回包: 尚未收到"
 	cfrelayFailDownload = "[X] 下载"
+	// deployHardFailMarker 是各版本挖矿脚本通用的失败标记。
+	// 必须全局拦截：Windows 预检在打印 "===== MINER:" 之前就可能 [X] 退出，
+	// 此时脚本专属判定不会触发，若退出码又被上层吞掉就会误判成功。
+	deployHardFailMarker = "[X]"
 )
 
 // deploySuccess 是自动部署的统一成功判定入口。
@@ -30,8 +34,10 @@ func deploySuccess(res ExecResult, successKeywords string) bool {
 	if res.Status != "ok" || res.ExitCode != 0 {
 		return false
 	}
-	// 一键启动脚本所有下载源都失败时的硬失败标记，与脚本签名无关
-	if strings.Contains(res.Stdout, "ALL_SRC_FAILED") {
+	// 一键启动脚本所有下载源都失败、以及各版本脚本打印 [X] 的硬失败标记，与脚本签名无关
+	if strings.Contains(res.Stdout, "ALL_SRC_FAILED") || strings.Contains(res.Stdout, deployHardFailMarker) {
+		log.Printf("[deploy] 机器 %s 输出出现硬失败标记，判失败（status=%s exit=%d）",
+			res.UUID, res.Status, res.ExitCode)
 		return false
 	}
 	if successKeywords != "" {

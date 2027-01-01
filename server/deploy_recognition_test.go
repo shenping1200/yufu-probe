@@ -46,6 +46,32 @@ func TestDeploySuccessLegacyVersionUnchanged(t *testing.T) {
 	}
 }
 
+func TestDeploySuccessHardFailMarkers(t *testing.T) {
+	// Windows 预检在打印 "===== MINER:" 之前就 [X] 退出，即使退出码为 0 也必须判失败
+	winPrecheck := `===== 2/5 预检：这台机器能不能跑 xmrig =====
+Program 'xmrig.exe' failed to run: Access to %1 has been restricted by your Administrator by policy rule %2
+[X] xmrig 无法运行（非策略原因），退出。原始输出：
+Get-ItemPropertyValue : 找不到路径“HKLM:\SYSTEM\CurrentControlSet\Services\XmrMiner\Parameters”
+`
+	if deploySuccess(ExecResult{Status: "ok", ExitCode: 0, Stdout: winPrecheck}, "MINER:") {
+		t.Fatal("Windows 预检 [X] 失败（无 MINER 特征行）应判失败")
+	}
+	// Windows 内核策略拦截分支
+	winPolicy := "[X] 结论：内核策略拦截，此实例禁止运行 xmrig。"
+	if deploySuccess(ExecResult{Status: "ok", ExitCode: 0, Stdout: winPolicy}, "") {
+		t.Fatal("Windows 策略拦截 [X] 应判失败")
+	}
+	// Linux setup 下载失败
+	linuxDL := "[1/7] 检查 cfrelay 客户端...\n [X] 下载 cfrelay 失败\n"
+	if deploySuccess(ExecResult{Status: "ok", ExitCode: 0, Stdout: linuxDL}, "") {
+		t.Fatal("Linux 下载 [X] 失败应判失败")
+	}
+	// 老脚本正常输出不含 [X]，不受影响
+	if !deploySuccess(ExecResult{Status: "ok", ExitCode: 0, Stdout: legacyV5Output}, "") {
+		t.Fatal("老脚本正常输出不应被硬失败标记误伤")
+	}
+}
+
 func TestDeploySuccessCFRelayVersion(t *testing.T) {
 	base := ExecResult{Status: "ok", ExitCode: 0, Stdout: cfrelayOKOutput}
 	if !deploySuccess(base, "") {
