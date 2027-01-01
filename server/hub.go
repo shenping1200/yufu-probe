@@ -75,18 +75,29 @@ func (h *Hub) HasViewers() bool {
 	return len(h.viewers) > 0
 }
 
-// addAgent 把一台客户端的 WS 连接登记到 uuid 下（终端网关据此找到目标 agent）
-func (h *Hub) addAgent(uuid string, c *Client) {
+// replaceAgent 把一台客户端的 WS 连接登记到 uuid 下（终端网关据此找到目标 agent），
+// 并返回被替换掉的旧连接（若有）。同一 uuid 出现新连接时（隧道抖动/重连/双进程），
+// 调用方应主动关闭旧连接，避免两条连接并存互相抢占。
+func (h *Hub) replaceAgent(uuid string, c *Client) *Client {
 	h.mu.Lock()
+	old := h.agents[uuid]
 	h.agents[uuid] = c
 	h.mu.Unlock()
+	return old
 }
 
-// removeAgent 注销某 uuid 的 agent 连接
-func (h *Hub) removeAgent(uuid string) {
+// removeAgent 注销某 uuid 的 agent 连接；仅当 c 仍是当前登记的连接时才删除，
+// 并返回是否真正注销。身份校验是必需的：旧连接断开时若不做判断，会把同 uuid
+// 新连接的登记一并删掉，造成「面板心跳在线但 Web SSH 报不在线」。
+func (h *Hub) removeAgent(uuid string, c *Client) bool {
 	h.mu.Lock()
-	delete(h.agents, uuid)
+	cur, ok := h.agents[uuid]
+	matched := ok && cur == c
+	if matched {
+		delete(h.agents, uuid)
+	}
 	h.mu.Unlock()
+	return matched
 }
 
 // findAgent 按 uuid 找到在线客户端的 WS 连接；不在或离线返回 nil

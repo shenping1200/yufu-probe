@@ -1090,9 +1090,12 @@ func agentWSHandler(cfg *Config, db *sql.DB, hub *Hub) http.HandlerFunc {
 		defer func() {
 			close(pingDone) // 先让 ping 保活协程退出，再关连接
 			if agentUUID != "" {
-				hub.removeAgent(agentUUID)
-				notifyAgentGone(agentUUID)   // 关闭该 agent 名下所有 Web SSH 会话
-				abortExecForAgent(agentUUID) // 中止该 agent 名下所有批量命令会话，别让调用方干等到超时
+				// 只有当前登记的连接才是真正的断线者：旧连接被新连接替换后退出时，
+				// 不得关闭新连接名下的 Web SSH/批量命令会话，也不得删除新连接的登记。
+				if hub.removeAgent(agentUUID, client) {
+					notifyAgentGone(agentUUID)   // 关闭该 agent 名下所有 Web SSH 会话
+					abortExecForAgent(agentUUID) // 中止该 agent 名下所有批量命令会话，别让调用方干等到超时
+				}
 			}
 			conn.Close()
 		}()
@@ -1122,12 +1125,16 @@ func agentWSHandler(cfg *Config, db *sql.DB, hub *Hub) http.HandlerFunc {
 			// 真正需要删机器走 DELETE /api/agents/{uuid}（uninstall-agent.sh 用的接口）。
 			if env.Action == "unregister" {
 				if env.UUID != "" {
-					live.Remove(env.UUID)
-					hub.removeAgent(env.UUID)
-					notifyAgentGone(env.UUID)
-					abortExecForAgent(env.UUID)
-					broadcastAgents(hub)
-					log.Printf("[ws] agent %s 主动断开（记录保留，由 DELETE 接口或离线超时处理）", env.UUID)
+					// 仅当这条连接就是当前登记的连接时才清理实时态；
+					// 旧进程/旧连接迟到的 unregister 不能把新连接的登记与内存状态清掉。
+					if hub.findAgent(env.UUID) == client {
+						live.Remove(env.UUID)
+						hub.removeAgent(env.UUID, client)
+						notifyAgentGone(env.UUID)
+						abortExecForAgent(env.UUID)
+						broadcastAgents(hub)
+						log.Printf("[ws] agent %s 主动断开（记录保留，由 DELETE 接口或离线超时处理）", env.UUID)
+					}
 				}
 				return
 			}
@@ -1160,8 +1167,14 @@ func agentWSHandler(cfg *Config, db *sql.DB, hub *Hub) http.HandlerFunc {
 			if agentUUID == "" {
 				agentUUID = rep.UUID
 				client.setPlatform(rep.Platform, rep.OS)
-				hub.addAgent(agentUUID, client)
-				log.Printf("[ws] agent %s 已登记，Web SSH 可用（platform=%s）", agentUUID, rep.Platform)
+				if old := hub.replaceAgent(agentUUID, client); old != nil && old != client {
+					// 同 uuid 已有旧连接：主动关掉它，让旧连接的 defer 立刻退出；
+					// removeAgent 带身份校验，不会误删这条新连接。
+					old.conn.Close()
+					log.Printf("[ws] agent %s 重新登记，已关闭旧连接（platform=%s）", agentUUID, rep.Platform)
+				} else {
+					log.Printf("[ws] agent %s 已登记，Web SSH 可用（platform=%s）", agentUUID, rep.Platform)
+				}
 			}
 			// 地理定位优先用公网 IPv4，其次 v6，再其次老字段 public_ip，
 			// 缺失时回退到上报的内网 IP

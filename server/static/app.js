@@ -1462,7 +1462,7 @@ document.getElementById('installModal').addEventListener('click', e => {
 });
 
 // ---------- Web SSH 终端 ----------
-let term = null, termFit = null, termWS = null, termUUID = '', termResizeHandler = null;
+let term = null, termFit = null, termWS = null, termUUID = '', termResizeHandler = null, termRetry = false;
 
 // base64 编解码（兼容中文等非 Latin1 字符）
 function b64enc(str) { return btoa(unescape(encodeURIComponent(str))); }
@@ -1503,6 +1503,7 @@ function closeTerminal(delay) {
 }
 
 function startTerminal(uuid, password) {
+  termRetry = false;
   term = new Terminal({
     cursorBlink: true,
     convertEol: true, // Windows 管道输出常只有换行不带回车，自动补回车避免阶梯状错行
@@ -1535,6 +1536,18 @@ function startTerminal(uuid, password) {
     } else if (m.action === 'data') {
       try { term.write(b64dec(m.data)); } catch (err) { term.write(m.data); }
     } else if (m.action === 'error') {
+      // 隧道抖动/重连瞬间，心跳在线与 SSH 通道登记可能短暂不同步：自动重试一次
+      if (m.message && m.message.indexOf('当前不在线') >= 0 && !termRetry) {
+        termRetry = true;
+        term.write('\r\n\x1b[33m连接通道尚未就绪，1.2 秒后自动重试...\x1b[0m\r\n');
+        try { termWS.close(); } catch (err) {}
+        setTimeout(() => {
+          if (termUUID && !document.getElementById('termModal').classList.contains('hidden')) {
+            startTerminal(termUUID, password);
+          }
+        }, 1200);
+        return;
+      }
       term.write('\r\n\x1b[31m' + m.message + '\x1b[0m\r\n');
       closeTerminal(2500);
     } else if (m.action === 'ended') {
@@ -1543,6 +1556,7 @@ function startTerminal(uuid, password) {
     }
   };
   termWS.onclose = () => {
+    if (termRetry) return;
     term.write('\r\n\x1b[90m[连接已关闭]\x1b[0m\r\n');
   };
   term.onData(d => {
